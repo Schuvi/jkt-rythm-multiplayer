@@ -210,11 +210,87 @@
     showResults: window.showResults,
     runIntro: window.runIntro,
     runStartCountdown: window.runStartCountdown,
+    loadSongAudio: window.loadSongAudio,
     shopBeginRun: window.Shop && window.Shop.beginRun ? window.Shop.beginRun.bind(window.Shop) : null,
     shopGetRun: window.Shop && window.Shop.getRun ? window.Shop.getRun.bind(window.Shop) : null,
     treasureRoll: window.Treasure && window.Treasure.roll ? window.Treasure.roll.bind(window.Treasure) : null,
     lbOnResults: window.Leaderboard && window.Leaderboard.onResults ? window.Leaderboard.onResults.bind(window.Leaderboard) : null,
   };
+
+  // Direct Asset Offload: rewrite song asset URLs to upstream CDN so audio, charts, & covers
+  // stream directly from upstream (0 bytes through Render) without CORS errors.
+  const mpCfg = window.__MP_CONFIG || {};
+  const UPSTREAM_CDN = typeof mpCfg.upstreamOrigin === 'string' ? mpCfg.upstreamOrigin.replace(/\/+$/, '') : '';
+  const OFFLOAD_ON = !!(mpCfg.offloadAssets && UPSTREAM_CDN && UPSTREAM_CDN !== location.origin);
+  const warmedAudioUrls = new Set();
+  let preloadingMatchAudio = false;
+
+  function toUpstreamUrl(u) {
+    if (typeof u !== 'string' || !u || /^(https?:|data:|blob:|\/)/i.test(u)) return u;
+    return UPSTREAM_CDN + '/' + u.replace(/^\.?\//, '');
+  }
+
+  if (OFFLOAD_ON) {
+    try {
+      if (Array.isArray(window.SONGS)) {
+        window.SONGS.forEach((s) => {
+          if (!s) return;
+          if (typeof s.audio === 'string') s.audio = toUpstreamUrl(s.audio);
+          if (typeof s.previewAudio === 'string') s.previewAudio = toUpstreamUrl(s.previewAudio);
+          if (typeof s.chart === 'string') s.chart = toUpstreamUrl(s.chart);
+          if (typeof s.cover === 'string') s.cover = toUpstreamUrl(s.cover);
+        });
+      }
+      // Also rewrite already-rendered relative cover images in #song-grid to skip 302 redirects
+      document.querySelectorAll('#song-grid img[src^="images/"]').forEach((im) => {
+        im.setAttribute('src', toUpstreamUrl(im.getAttribute('src')));
+      });
+    } catch {}
+
+    // Override loadSongAudio for cross-origin URLs so it never triggers doomed CORS fetch() calls
+    if (typeof orig.loadSongAudio === 'function') {
+      window.loadSongAudio = async function (song) {
+        if (!song || !song.audio) return null;
+        const isCrossOrigin = /^https?:\/\//i.test(song.audio) && !song.audio.startsWith(location.origin + '/');
+        if (!isCrossOrigin) {
+          return orig.loadSongAudio.apply(this, arguments);
+        }
+        // Only warm HTTP cache during multiplayer match_prepare; return URL directly on startSong()
+        if (preloadingMatchAudio && !warmedAudioUrls.has(song.audio)) {
+          await new Promise((resolve) => {
+            let done = false;
+            const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            const pre = new Audio();
+            pre.preload = 'auto';
+            const finish = (ok) => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              pre.removeEventListener('canplay', onOk);
+              pre.removeEventListener('canplaythrough', onOk);
+              pre.removeEventListener('error', onErr);
+              try { pre.src = ''; pre.load(); } catch {}
+              if (ok) warmedAudioUrls.add(song.audio);
+              resolve();
+            };
+            const onOk = () => finish(true);
+            const onErr = () => finish(false);
+            pre.addEventListener('canplay', onOk, { once: true });
+            pre.addEventListener('canplaythrough', onOk, { once: true });
+            pre.addEventListener('error', onErr, { once: true });
+            const timer = setTimeout(() => finish(false), isIOS ? 2200 : 4500);
+            try {
+              pre.src = song.audio;
+              pre.load();
+            } catch {
+              finish(false);
+            }
+          });
+        }
+        return song.audio;
+      };
+    }
+  }
 
   const FAIR_RUN_OBJ = { mult: 1, bonus: 0, center: null, breakdown: { total: 0 }, cards: [] };
 
@@ -416,7 +492,8 @@
     }
 
     try {
-      // Preload chart & audio into game.js's own caches before signaling READY
+      // Preload chart & audio into browser/game caches before signaling READY
+      preloadingMatchAudio = true;
       const jobs = [];
       if (typeof window.loadChartFor === 'function') jobs.push(window.loadChartFor(song));
       if (typeof window.loadSongAudio === 'function') jobs.push(window.loadSongAudio(song));
@@ -425,6 +502,8 @@
     } catch (err) {
       console.warn('[MP] preload failed:', err);
       wsSend({ type: 'match_loaded', matchId: msg.matchId, ok: false });
+    } finally {
+      preloadingMatchAudio = false;
     }
   }
 

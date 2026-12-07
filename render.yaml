@@ -12,3 +12,5 @@ services:
         value: production
       - key: UPSTREAM_ORIGIN
         value: https://jeketi-rhythm.web.id
+      - key: OFFLOAD_ASSETS
+        value: "true"
