@@ -5,8 +5,85 @@
   window.__MP_INITIALIZED = true;
 
   const LS_MP_NAME = 'jeketi.mp.name';
+  const LS_MP_TOKEN = 'jeketi.mp.token';
+  const SS_MP_SESSION = 'jeketi.mp.session';
+  const LS_MP_SESSION_BACKUP = 'jeketi.mp.session.backup';
+  const SESSION_BACKUP_TTL_MS = 30 * 60 * 1000;
   const MAX_CHAT = 40;
   const TELEMETRY_MS = 250;
+
+  function syncMobileScaleClass() {
+    try {
+      const coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+      // index.html scales a 1536x776 iframe on mobile landscape, and game.html sets viewport width=1920
+      const isVirtualLandscape = coarse && window.innerWidth >= 960;
+      document.documentElement.classList.toggle('mp-mobile-virtual', isVirtualLandscape);
+    } catch {}
+  }
+  syncMobileScaleClass();
+  window.addEventListener('resize', syncMobileScaleClass);
+  window.addEventListener('orientationchange', () => setTimeout(syncMobileScaleClass, 120));
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', syncMobileScaleClass);
+
+  function getOrCreatePlayerToken() {
+    try {
+      let tok = sessionStorage.getItem(LS_MP_TOKEN) || localStorage.getItem(LS_MP_TOKEN);
+      if (tok && tok.length >= 8) {
+        sessionStorage.setItem(LS_MP_TOKEN, tok);
+        return tok;
+      }
+      const arr = new Uint8Array(12);
+      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(arr);
+      else for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+      tok = Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+      sessionStorage.setItem(LS_MP_TOKEN, tok);
+      localStorage.setItem(LS_MP_TOKEN, tok);
+      return tok;
+    } catch {
+      return 't_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    }
+  }
+
+  function saveRoomSession(room) {
+    if (!room || !room.code) return;
+    const me = Array.isArray(room.players) ? room.players.find((p) => p.id === state.clientId) : null;
+    const payload = {
+      code: room.code,
+      playerToken: state.playerToken,
+      name: (me && me.name) || getSavedName() || 'Player',
+      wasHost: room.hostId === state.clientId,
+      settings: room.settings || null,
+      savedAt: Date.now(),
+    };
+    const json = JSON.stringify(payload);
+    try { sessionStorage.setItem(SS_MP_SESSION, json); } catch {}
+    try { localStorage.setItem(LS_MP_SESSION_BACKUP, json); } catch {}
+  }
+
+  function loadRoomSession() {
+    try {
+      const rawSession = sessionStorage.getItem(SS_MP_SESSION);
+      if (rawSession) {
+        const parsed = JSON.parse(rawSession);
+        if (parsed && parsed.code) return parsed;
+      }
+    } catch {}
+    try {
+      const rawBackup = localStorage.getItem(LS_MP_SESSION_BACKUP);
+      if (rawBackup) {
+        const parsed = JSON.parse(rawBackup);
+        if (parsed && parsed.code && (!parsed.savedAt || Date.now() - parsed.savedAt <= SESSION_BACKUP_TTL_MS)) {
+          return parsed;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  function clearRoomSession() {
+    try { sessionStorage.removeItem(SS_MP_SESSION); } catch {}
+    try { localStorage.removeItem(LS_MP_SESSION_BACKUP); } catch {}
+  }
 
   // =========================================================================
   // 1. State & Clock Synchronization (NTP-lite)
@@ -15,6 +92,10 @@
     ws: null,
     wsConnected: false,
     clientId: null,
+    playerToken: getOrCreatePlayerToken(),
+    reconnectTimer: null,
+    reconnectAttempt: 0,
+    resumingSession: false,
     serverOffsetMs: 0, // serverNow ≈ Date.now() + serverOffsetMs
     rttMs: 0,
     pingSamples: [],
@@ -478,7 +559,51 @@
     return `${proto}//${location.host}/__mp/ws`;
   }
 
+  function clearReconnectTimer() {
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+  }
+
+  function scheduleSessionReconnect() {
+    if (!loadRoomSession()) return;
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+    clearReconnectTimer();
+    const delays = [700, 1500, 2500, 4000, 5000];
+    const delay = delays[Math.min(state.reconnectAttempt, delays.length - 1)];
+    state.reconnectAttempt++;
+    state.reconnectTimer = setTimeout(() => {
+      state.reconnectTimer = null;
+      if (document.hidden) return;
+      resumeSavedSession(false);
+    }, delay);
+  }
+
+  function resumeSavedSession(openOnSuccess) {
+    const saved = loadRoomSession();
+    if (!saved || !saved.code) return false;
+    state.resumingSession = true;
+    if (saved.playerToken) state.playerToken = saved.playerToken;
+    connectWs(() => {
+      wsSend({
+        type: 'resume_session',
+        code: saved.code,
+        playerToken: state.playerToken,
+        name: saved.name || getSavedName() || 'Player',
+        wasHost: !!saved.wasHost,
+        settings: saved.settings || null,
+      });
+      if (openOnSuccess && !state.matchActive) {
+        openModal();
+        renderModal();
+      }
+    });
+    return true;
+  }
+
   function connectWs(onOpen) {
+    clearReconnectTimer();
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
       if (onOpen) onOpen();
       return;
@@ -493,6 +618,7 @@
 
     ws.addEventListener('open', () => {
       state.wsConnected = true;
+      state.reconnectAttempt = 0;
       state.errorMsg = '';
       // Take 3 quick clock samples on connect for accurate synced countdown
       runClockCalibration();
@@ -506,26 +632,51 @@
       handleServerMessage(msg);
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
+      if (state.ws === ws) state.ws = null;
       state.wsConnected = false;
       if (state.matchActive) {
         // Never abort active gameplay mid-song on momentary network drop; just update badge
         renderLiveHud();
       }
-      state.room = null;
-      hideSyncBanner();
+      const hasSaved = !!loadRoomSession();
+      if (!hasSaved) {
+        state.room = null;
+        hideSyncBanner();
+      } else if (ev && ev.code !== 4001) {
+        // Keep room UI intact and auto-reconnect (e.g. mobile multitasking to WhatsApp)
+        scheduleSessionReconnect();
+      }
       updateLaunchBtnState();
       if (state.modalOpen) {
-        state.errorMsg = 'Koneksi ke server multiplayer terputus.';
+        state.errorMsg = hasSaved
+          ? 'Menyambung ulang ke room…'
+          : 'Koneksi ke server multiplayer terputus.';
         renderModal();
       }
     });
 
     ws.addEventListener('error', () => {
-      state.errorMsg = 'Gagal terhubung ke server multiplayer.';
+      if (!loadRoomSession()) {
+        state.errorMsg = 'Gagal terhubung ke server multiplayer.';
+      }
       if (state.modalOpen) renderModal();
     });
   }
+
+  // Instant reconnect when returning from WhatsApp / background / network recovery
+  const tryInstantResume = () => {
+    if (document.hidden) return;
+    if (!loadRoomSession()) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      state.reconnectAttempt = 0;
+      resumeSavedSession(false);
+    }
+  };
+  document.addEventListener('visibilitychange', tryInstantResume);
+  window.addEventListener('online', tryInstantResume);
+  window.addEventListener('focus', tryInstantResume);
+  window.addEventListener('pageshow', (e) => { if (e.persisted) tryInstantResume(); });
 
   function wsSend(payload) {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
@@ -558,6 +709,26 @@
       case 'welcome':
         state.clientId = msg.clientId;
         break;
+      case 'session_resumed':
+        state.clientId = msg.clientId;
+        if (msg.playerToken) state.playerToken = msg.playerToken;
+        state.resumingSession = false;
+        state.errorMsg = '';
+        if (msg.recreated) {
+          pushChat({ sys: true, text: 'Room dipulihkan otomatis dengan kode & settingan sebelumnya.' });
+        }
+        break;
+      case 'session_expired':
+        state.resumingSession = false;
+        state.room = null;
+        clearRoomSession();
+        hideSyncBanner();
+        updateLaunchBtnState();
+        if (state.modalOpen) {
+          state.errorMsg = 'Sesi room sebelumnya sudah berakhir.';
+          renderModal();
+        }
+        break;
       case 'pong':
         recordClockSample(msg.t0, msg.serverTime);
         if (state.modalOpen) updatePingBadge();
@@ -568,6 +739,7 @@
         break;
       case 'kicked':
         state.room = null;
+        clearRoomSession();
         state.errorMsg = msg.message || 'Kamu dikeluarkan dari room.';
         if (state.matchActive) exitGameCleanly();
         hideSyncBanner();
@@ -583,7 +755,9 @@
         break;
       case 'room_state':
         state.room = msg.room;
+        state.resumingSession = false;
         state.errorMsg = '';
+        saveRoomSession(msg.room);
         updateLaunchBtnState();
         if (state.room && state.room.state === 'loading') {
           updateSyncBannerPlayers();
@@ -1072,6 +1246,7 @@
         wsSend({
           type: 'create_room',
           name: nick,
+          playerToken: state.playerToken,
           songId: firstSong ? firstSong.id : 'ayo_senyumlah',
           fairMode: true,
           noFail: true,
@@ -1104,7 +1279,7 @@
       state.pendingInviteCode = '';
       state.chatLog = [];
       connectWs(() => {
-        wsSend({ type: 'join_room', code, name: nick });
+        wsSend({ type: 'join_room', code, name: nick, playerToken: state.playerToken });
       });
     };
     joinBtn.addEventListener('click', doJoin);
@@ -1265,7 +1440,11 @@
       row.appendChild(leftSide);
 
       const rightSide = el('div', { className: 'mp-row' });
-      rightSide.appendChild(el('span', { className: 'mp-badge ' + (p.ready ? 'ready' : 'wait') }, p.ready ? 'READY' : 'BELUM READY'));
+      if (p.connected === false) {
+        rightSide.appendChild(el('span', { className: 'mp-badge offline' }, 'OFFLINE'));
+      } else {
+        rightSide.appendChild(el('span', { className: 'mp-badge ' + (p.ready ? 'ready' : 'wait') }, p.ready ? 'READY' : 'BELUM READY'));
+      }
       if (isHost && p.id !== state.clientId) {
         const kickBtn = el('button', { className: 'mp-btn red sm', type: 'button' }, 'Kick');
         kickBtn.addEventListener('click', () => wsSend({ type: 'kick_player', targetId: p.id }));
@@ -1301,6 +1480,7 @@
     // Footer Actions
     const leaveBtn = el('button', { className: 'mp-btn red sm', type: 'button' }, 'Keluar Room');
     leaveBtn.addEventListener('click', () => {
+      clearRoomSession();
       wsSend({ type: 'leave_room' });
       state.room = null;
       updateLaunchBtnState();
@@ -1310,7 +1490,7 @@
 
     const rightBtns = el('div', { className: 'mp-row' });
     if (isHost) {
-      const allOthersReady = room.players.every((p) => p.isHost || p.ready);
+      const allOthersReady = room.players.every((p) => p.connected !== false && (p.isHost || p.ready));
       const startBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'MULAI MATCH');
       startBtn.disabled = !allOthersReady;
       startBtn.addEventListener('click', () => {
@@ -1394,6 +1574,7 @@
 
     const leaveBtn = el('button', { className: 'mp-btn red sm', type: 'button' }, 'Keluar Room');
     leaveBtn.addEventListener('click', () => {
+      clearRoomSession();
       wsSend({ type: 'leave_room' });
       state.room = null;
       updateLaunchBtnState();
@@ -1441,9 +1622,9 @@
   }
 
   // =========================================================================
-  // 7. Auto-detect ?room=XXXXX invite links (Desktop & Mobile iframe)
+  // 7. Auto-detect ?room=XXXXX invite links OR auto-resume saved room session
   // =========================================================================
-  (function checkInviteParam() {
+  (function bootInviteOrSession() {
     let roomCode = '';
     try {
       roomCode = new URLSearchParams(location.search).get('room') || '';
@@ -1456,12 +1637,26 @@
       } catch {}
     }
     if (roomCode) {
-      state.pendingInviteCode = roomCode.trim().toUpperCase().slice(0, 8);
+      const cleanCode = roomCode.trim().toUpperCase().slice(0, 8);
+      const saved = loadRoomSession();
+      // If user already belongs to this exact room, resume seamlessly instead of showing empty Join form
+      if (saved && saved.code === cleanCode) {
+        setTimeout(() => resumeSavedSession(true), 350);
+        return;
+      }
+      state.pendingInviteCode = cleanCode;
       setTimeout(() => {
         openModal();
         connectWs();
         renderModal();
       }, 450);
+      return;
+    }
+
+    // No ?room= invite -> auto-resume saved room after reload, multitasking, or browser reopen
+    const saved = loadRoomSession();
+    if (saved && saved.code) {
+      setTimeout(() => resumeSavedSession(false), 300);
     }
   })();
 })();

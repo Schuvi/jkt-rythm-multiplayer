@@ -665,6 +665,7 @@ body.mp-match-active #mp-live-hud.show {
 .mp-badge.ready { background: #2f9e6a; }
 .mp-badge.wait { background: #9ca3af; }
 .mp-badge.load { background: #2563eb; }
+.mp-badge.offline { background: #d97706; }
 
 /* Lobby Chat */
 .mp-chat-log {
@@ -794,4 +795,271 @@ body.mp-match-active #mp-live-hud.show {
   justify-content: center;
   gap: 6px;
   margin-bottom: 14px;
+}
+
+/* ==========================================================================
+   MOBILE READABILITY & SCALING FIX
+   1. Mobile Portrait (device-width ~360-430px): generous touch targets
+   2. Mobile Virtual Landscape (html.mp-mobile-virtual):
+      index.html scales a 1536x776 iframe down ~0.48x in menu, and game.html
+      sets viewport width=1920 (~0.42x) in gameplay. We scale MP UI up ~2x in
+      CSS pixels so it renders crisp, big, and easy to tap on phones.
+   ========================================================================== */
+@media (pointer: coarse) and (orientation: portrait) {
+  #mp-launch-btn {
+    font-size: 16px;
+    padding: 12px 20px;
+  }
+  .mp-card {
+    width: 96vw;
+    max-height: 90dvh;
+    padding: 14px 14px;
+  }
+  .mp-title { font-size: 22px; }
+  .mp-btn { min-height: 42px; font-size: 15px; padding: 10px 16px; }
+  .mp-btn.sm { min-height: 36px; font-size: 13px; padding: 7px 12px; }
+  .mp-input { font-size: 16px; padding: 10px 12px; }
+  .mp-player-row { font-size: 15px; padding: 9px 10px; }
+  .mp-toggle { font-size: 14px; }
+  .mp-toggle input { width: 20px; height: 20px; }
+  .mp-step-btn { width: 30px; height: 30px; font-size: 17px; }
+  .mp-close { width: 40px; height: 40px; font-size: 22px; }
+}
+
+html.mp-mobile-virtual #mp-launch-btn {
+  right: 28px;
+  bottom: 24px;
+  padding: 18px 34px;
+  border-width: 5px;
+  gap: 14px;
+  font-size: 28px;
+  box-shadow: 0 7px 0 #a3265d, 0 12px 28px rgba(0, 0, 0, 0.42);
+}
+html.mp-mobile-virtual #mp-launch-btn.in-room {
+  box-shadow: 0 7px 0 #165e3b, 0 12px 28px rgba(0, 0, 0, 0.42);
+}
+html.mp-mobile-virtual #mp-launch-dot {
+  width: 16px;
+  height: 16px;
+}
+
+html.mp-mobile-virtual #mp-forfeit-btn {
+  top: 20px;
+  right: 20px;
+  padding: 12px 24px;
+  border-width: 3px;
+  font-size: 22px;
+}
+html.mp-mobile-virtual #mp-forfeit-confirm {
+  top: 86px;
+  right: 20px;
+  max-width: 420px;
+  padding: 18px 22px;
+  border-width: 3px;
+  border-radius: 20px;
+  gap: 14px;
+  font-size: 22px;
+}
+html.mp-mobile-virtual #mp-forfeit-confirm button {
+  padding: 12px 18px;
+  border-width: 3px;
+  font-size: 20px;
+}
+
+html.mp-mobile-virtual #mp-live-hud {
+  left: 20px;
+  top: 112px;
+  width: min(390px, 27vw);
+  gap: 7px;
+}
+html.mp-mobile-virtual .mp-hud-header {
+  font-size: 19px;
+  padding: 6px 14px;
+  border-radius: 12px;
+}
+html.mp-mobile-virtual .mp-hud-row {
+  grid-template-columns: 42px 1fr auto;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 14px;
+  border-width: 2.5px;
+  font-size: 21px;
+}
+html.mp-mobile-virtual .mp-hud-sub {
+  font-size: 16px;
+}
+
+html.mp-mobile-virtual #mp-modal {
+  padding: 20px;
+}
+html.mp-mobile-virtual .mp-card {
+  width: min(94vw, 1340px);
+  max-height: 92vh;
+  padding: 24px 30px;
+  border-radius: 28px;
+  border-width: 5px;
+  gap: 16px;
+}
+html.mp-mobile-virtual .mp-title {
+  font-size: 42px;
+}
+html.mp-mobile-virtual .mp-close {
+  width: 58px;
+  height: 58px;
+  border-width: 4px;
+  font-size: 32px;
+}
+html.mp-mobile-virtual .mp-body {
+  gap: 16px;
+}
+html.mp-mobile-virtual .mp-status-bar {
+  padding: 10px 16px;
+  border-radius: 16px;
+  font-size: 22px;
+}
+html.mp-mobile-virtual .mp-pill {
+  padding: 6px 15px;
+  font-size: 20px;
+}
+html.mp-mobile-virtual .mp-panel {
+  border-radius: 20px;
+  border-width: 3px;
+  padding: 18px 20px;
+  gap: 12px;
+}
+html.mp-mobile-virtual .mp-label {
+  font-size: 20px;
+}
+html.mp-mobile-virtual .mp-input {
+  padding: 14px 18px;
+  border-radius: 16px;
+  border-width: 4px;
+  font-size: 26px;
+}
+html.mp-mobile-virtual .mp-btn {
+  padding: 15px 28px;
+  border-width: 4px;
+  font-size: 24px;
+  box-shadow: 0 5px 0 rgba(0, 0, 0, 0.25);
+}
+html.mp-mobile-virtual .mp-btn.sm {
+  padding: 10px 18px;
+  font-size: 20px;
+}
+html.mp-mobile-virtual .mp-error {
+  font-size: 22px;
+  min-height: 28px;
+}
+html.mp-mobile-virtual .mp-code-box {
+  padding: 14px 20px;
+  border-radius: 18px;
+  border-width: 3px;
+}
+html.mp-mobile-virtual .mp-code-val {
+  font-size: 40px;
+}
+html.mp-mobile-virtual .mp-song-cover {
+  width: 82px;
+  height: 82px;
+  border-radius: 14px;
+}
+html.mp-mobile-virtual .mp-song-title {
+  font-size: 28px;
+}
+html.mp-mobile-virtual .mp-song-artist {
+  font-size: 21px;
+}
+html.mp-mobile-virtual .mp-song-list {
+  max-height: 290px;
+  border-radius: 16px;
+  border-width: 3px;
+}
+html.mp-mobile-virtual .mp-song-item {
+  padding: 14px 18px;
+  font-size: 23px;
+}
+html.mp-mobile-virtual .mp-toggle {
+  font-size: 22px;
+  gap: 10px;
+}
+html.mp-mobile-virtual .mp-toggle input {
+  width: 30px;
+  height: 30px;
+}
+html.mp-mobile-virtual .mp-select {
+  padding: 8px 16px;
+  border-width: 3px;
+  border-radius: 14px;
+  font-size: 22px;
+}
+html.mp-mobile-virtual .mp-player-row {
+  padding: 13px 18px;
+  border-radius: 16px;
+  font-size: 24px;
+}
+html.mp-mobile-virtual .mp-badge {
+  font-size: 18px;
+  padding: 5px 14px;
+}
+html.mp-mobile-virtual .mp-chat-log {
+  max-height: 150px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  font-size: 20px;
+  gap: 6px;
+}
+html.mp-mobile-virtual .mp-chat-form .mp-input {
+  padding: 11px 16px;
+  font-size: 22px;
+}
+html.mp-mobile-virtual .mp-opt-chips {
+  gap: 10px;
+  font-size: 21px;
+}
+html.mp-mobile-virtual .mp-opt-chip {
+  padding: 7px 14px;
+  gap: 8px;
+}
+html.mp-mobile-virtual .mp-step-btn {
+  width: 40px;
+  height: 40px;
+  font-size: 24px;
+  border-width: 3px;
+}
+html.mp-mobile-virtual .mp-podium-row {
+  grid-template-columns: 62px 1fr auto auto;
+  gap: 14px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  font-size: 23px;
+}
+html.mp-mobile-virtual .mp-podium-rank {
+  font-size: 32px;
+}
+html.mp-mobile-virtual .mp-podium-score {
+  font-size: 28px;
+}
+html.mp-mobile-virtual .mp-podium-meta {
+  font-size: 18px;
+}
+html.mp-mobile-virtual .mp-footer {
+  padding-top: 10px;
+  gap: 12px;
+}
+html.mp-mobile-virtual .mp-sync-box {
+  max-width: 780px;
+  padding: 36px;
+  border-radius: 26px;
+  border-width: 5px;
+}
+html.mp-mobile-virtual .mp-sync-title {
+  font-size: 38px;
+}
+html.mp-mobile-virtual .mp-sync-sub {
+  font-size: 26px;
+  margin-bottom: 20px;
+}
+html.mp-mobile-virtual .mp-sync-list {
+  gap: 10px;
+  margin-bottom: 22px;
 }

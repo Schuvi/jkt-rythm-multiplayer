@@ -6,6 +6,8 @@ const LOAD_TIMEOUT_MS = 18_000;
 const START_LEAD_MS = 4_200;
 const SCOREBOARD_TICK_MS = 200;
 const IDLE_ROOM_TTL_MS = 30 * 60 * 1000;
+const RECONNECT_GRACE_LOBBY_MS = 5 * 60 * 1000; // 5 minutes for mobile multitasking / browser reopen
+const RECONNECT_GRACE_MATCH_MS = 90 * 1000;     // 90 seconds during loading/playing
 const MAX_NAME_LEN = 12;
 
 function generateRoomCode(existing) {
@@ -16,6 +18,15 @@ function generateRoomCode(existing) {
     if (!existing.has(code)) return code;
   }
   return randomBytes(4).toString('hex').toUpperCase();
+}
+
+function sanitizeCode(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+
+function sanitizeToken(raw) {
+  const s = String(raw || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48);
+  return s || randomBytes(12).toString('hex');
 }
 
 function sanitizeName(raw) {
@@ -45,14 +56,62 @@ export class RoomManager {
     clearInterval(this.cleanupTimer);
     for (const room of this.rooms.values()) {
       this.clearRoomTimers(room);
+      for (const p of room.players.values()) {
+        if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+      }
     }
     this.rooms.clear();
   }
 
   attachSocket(ws) {
-    const client = {
-      id: 'p' + (this.clientSeq++),
+    const conn = {
       ws,
+      client: null,
+    };
+
+    const initialClient = this.createClientObject(ws);
+    conn.client = initialClient;
+
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
+
+    this.send(initialClient, {
+      type: 'welcome',
+      clientId: initialClient.id,
+      playerToken: initialClient.token,
+      serverTime: Date.now(),
+    });
+
+    ws.on('message', (raw) => {
+      if (raw.length > 8192) return;
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg.type !== 'string') return;
+      this.handleMessage(conn, msg);
+    });
+
+    ws.on('close', () => {
+      this.handleSocketDisconnect(conn);
+    });
+
+    ws.on('error', () => {
+      this.handleSocketDisconnect(conn);
+    });
+
+    return initialClient;
+  }
+
+  createClientObject(ws, token = null) {
+    return {
+      id: 'p' + (this.clientSeq++),
+      token: sanitizeToken(token),
+      ws,
+      connected: true,
+      disconnectTimer: null,
       name: 'Player',
       roomCode: null,
       ready: false,
@@ -71,37 +130,34 @@ export class RoomManager {
       finishedAt: null,
       lastScoreUpdate: 0,
     };
+  }
 
-    ws.isAlive = true;
-    ws.on('pong', () => { ws.isAlive = true; });
+  handleSocketDisconnect(conn) {
+    const client = conn.client;
+    if (!client) return;
+    // Ignore stale socket close if client has already reattached to a newer socket
+    if (client.ws !== conn.ws) return;
+    client.ws = null;
+    client.connected = false;
 
-    this.send(client, {
-      type: 'welcome',
-      clientId: client.id,
-      serverTime: Date.now(),
-    });
+    const room = this.getRoomOf(client);
+    if (!room) return;
 
-    ws.on('message', (raw) => {
-      if (raw.length > 8192) return;
-      let msg;
-      try {
-        msg = JSON.parse(raw.toString('utf8'));
-      } catch {
-        return;
+    const graceMs = (room.state === 'playing' || room.state === 'loading')
+      ? RECONNECT_GRACE_MATCH_MS
+      : RECONNECT_GRACE_LOBBY_MS;
+
+    if (client.disconnectTimer) clearTimeout(client.disconnectTimer);
+    client.disconnectTimer = setTimeout(() => {
+      client.disconnectTimer = null;
+      if (!client.connected) {
+        this.removePlayerFromRoom(client, true);
       }
-      if (!msg || typeof msg.type !== 'string') return;
-      this.handleMessage(client, msg);
-    });
+    }, graceMs);
+    if (client.disconnectTimer.unref) client.disconnectTimer.unref();
 
-    ws.on('close', () => {
-      this.leaveRoom(client);
-    });
-
-    ws.on('error', () => {
-      this.leaveRoom(client);
-    });
-
-    return client;
+    room.updatedAt = Date.now();
+    this.broadcastRoomState(room);
   }
 
   send(client, payload) {
@@ -123,7 +179,8 @@ export class RoomManager {
     }
   }
 
-  handleMessage(client, msg) {
+  handleMessage(conn, msg) {
+    const client = conn.client;
     switch (msg.type) {
       case 'ping': {
         this.send(client, {
@@ -134,15 +191,21 @@ export class RoomManager {
         break;
       }
       case 'create_room': {
+        if (msg.playerToken) client.token = sanitizeToken(msg.playerToken);
         this.createRoom(client, msg);
         break;
       }
       case 'join_room': {
+        if (msg.playerToken) client.token = sanitizeToken(msg.playerToken);
         this.joinRoom(client, msg);
         break;
       }
+      case 'resume_session': {
+        this.resumeSession(conn, msg);
+        break;
+      }
       case 'leave_room': {
-        this.leaveRoom(client);
+        this.removePlayerFromRoom(client, false);
         break;
       }
       case 'set_ready': {
@@ -190,10 +253,13 @@ export class RoomManager {
     }
   }
 
-  createRoom(client, msg) {
-    this.leaveRoom(client);
+  createRoom(client, msg, forcedCode = null) {
+    this.removePlayerFromRoom(client, false);
     client.name = sanitizeName(msg.name);
-    const code = generateRoomCode(this.rooms);
+    const desiredCode = forcedCode ? sanitizeCode(forcedCode) : '';
+    const code = (desiredCode && desiredCode.length >= 4 && !this.rooms.has(desiredCode))
+      ? desiredCode
+      : generateRoomCode(this.rooms);
     const songId = typeof msg.songId === 'string' && msg.songId.trim() ? msg.songId.trim().slice(0, 80) : 'ayo_senyumlah';
 
     const room = {
@@ -217,16 +283,17 @@ export class RoomManager {
     };
 
     this.resetPlayerMatchState(client, 'lobby');
-    client.ready = true; // host defaults ready
+    client.ready = true;
     client.roomCode = code;
     room.players.set(client.id, client);
     this.rooms.set(code, room);
 
     this.broadcastRoomState(room);
+    return room;
   }
 
   joinRoom(client, msg) {
-    const code = String(msg.code || '').trim().toUpperCase();
+    const code = sanitizeCode(msg.code);
     const room = this.rooms.get(code);
     if (!room) {
       this.send(client, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'Room tidak ditemukan.' });
@@ -241,7 +308,7 @@ export class RoomManager {
       return;
     }
 
-    this.leaveRoom(client);
+    this.removePlayerFromRoom(client, false);
     client.name = sanitizeName(msg.name);
     this.resetPlayerMatchState(client, 'lobby');
     client.ready = false;
@@ -256,7 +323,110 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
-  leaveRoom(client) {
+  resumeSession(conn, msg) {
+    const code = sanitizeCode(msg.code);
+    const token = sanitizeToken(msg.playerToken);
+    const name = sanitizeName(msg.name);
+
+    if (!code) {
+      this.send(conn.client, { type: 'session_expired', reason: 'INVALID_CODE' });
+      return;
+    }
+
+    const room = this.rooms.get(code);
+    if (room) {
+      // 1. Find existing player slot by token (even if temporarily disconnected or replacing stale tab)
+      let existing = null;
+      for (const p of room.players.values()) {
+        if (p.token === token) {
+          existing = p;
+          break;
+        }
+      }
+
+      if (existing) {
+        if (existing.disconnectTimer) {
+          clearTimeout(existing.disconnectTimer);
+          existing.disconnectTimer = null;
+        }
+        // Close previous superseded socket silently if still open
+        const prevWs = existing.ws;
+        existing.ws = conn.ws;
+        existing.connected = true;
+        if (name) existing.name = name;
+        conn.client = existing;
+
+        if (prevWs && prevWs !== conn.ws && prevWs.readyState <= 1) {
+          try { prevWs.close(4001, 'Session resumed on new connection'); } catch {}
+        }
+
+        room.updatedAt = Date.now();
+        this.send(existing, {
+          type: 'session_resumed',
+          clientId: existing.id,
+          playerToken: existing.token,
+          recreated: false,
+        });
+        this.broadcastRoomState(room);
+        if (room.state === 'playing') {
+          this.send(existing, {
+            type: 'scoreboard',
+            matchId: room.matchId,
+            rows: this.buildRankedRows(room),
+          });
+        }
+        return;
+      }
+
+      // 2. Room still exists in lobby/results and has space -> rejoin cleanly
+      if ((room.state === 'lobby' || room.state === 'results') && room.players.size < room.settings.maxPlayers) {
+        conn.client.token = token;
+        this.joinRoom(conn.client, { code, name });
+        this.send(conn.client, {
+          type: 'session_resumed',
+          clientId: conn.client.id,
+          playerToken: conn.client.token,
+          recreated: false,
+        });
+        return;
+      }
+
+      this.send(conn.client, {
+        type: 'session_expired',
+        reason: room.state === 'playing' ? 'MATCH_IN_PROGRESS' : 'ROOM_FULL',
+      });
+      return;
+    }
+
+    // 3. Room expired or server restarted while user closed browser:
+    // If user was Host, recreate the exact same room code & settings so invited friends can still join!
+    if (msg.wasHost) {
+      conn.client.token = token;
+      const fallback = msg.settings && typeof msg.settings === 'object' ? msg.settings : {};
+      this.createRoom(conn.client, {
+        name,
+        songId: fallback.songId,
+        fairMode: fallback.fairMode,
+        noFail: fallback.noFail,
+        maxPlayers: fallback.maxPlayers,
+      }, code);
+      this.send(conn.client, {
+        type: 'session_resumed',
+        clientId: conn.client.id,
+        playerToken: conn.client.token,
+        recreated: true,
+      });
+      return;
+    }
+
+    this.send(conn.client, { type: 'session_expired', reason: 'ROOM_CLOSED' });
+  }
+
+  removePlayerFromRoom(client, timedOut) {
+    if (client.disconnectTimer) {
+      clearTimeout(client.disconnectTimer);
+      client.disconnectTimer = null;
+    }
     if (!client.roomCode) return;
     const room = this.rooms.get(client.roomCode);
     client.roomCode = null;
@@ -273,19 +443,24 @@ export class RoomManager {
     }
 
     if (room.hostId === client.id) {
-      const nextHost = room.players.values().next().value;
+      // Prefer a currently connected player as the new host
+      let nextHost = null;
+      for (const p of room.players.values()) {
+        if (p.connected) { nextHost = p; break; }
+      }
+      if (!nextHost) nextHost = room.players.values().next().value;
       if (nextHost) {
         room.hostId = nextHost.id;
         nextHost.ready = true;
         this.broadcast(room, {
           type: 'system_notice',
-          text: `${wasName} keluar. ${nextHost.name} sekarang menjadi Host.`,
+          text: `${wasName} ${timedOut ? 'terputus' : 'keluar'}. ${nextHost.name} sekarang menjadi Host.`,
         });
       }
     } else {
       this.broadcast(room, {
         type: 'system_notice',
-        text: `${wasName} keluar dari room.`,
+        text: `${wasName} ${timedOut ? 'terputus' : 'keluar'} dari room.`,
       });
     }
 
@@ -342,7 +517,7 @@ export class RoomManager {
     const target = room.players.get(targetId);
     if (!target) return;
     this.send(target, { type: 'kicked', message: 'Kamu dikeluarkan dari room oleh Host.' });
-    this.leaveRoom(target);
+    this.removePlayerFromRoom(target, false);
   }
 
   handleChat(client, rawText) {
@@ -366,8 +541,18 @@ export class RoomManager {
     if (room.state !== 'lobby' && room.state !== 'results') return;
 
     const notReady = [];
+    const offline = [];
     for (const p of room.players.values()) {
-      if (p.id !== room.hostId && !p.ready) notReady.push(p.name);
+      if (!p.connected) offline.push(p.name);
+      else if (p.id !== room.hostId && !p.ready) notReady.push(p.name);
+    }
+    if (offline.length > 0) {
+      this.send(client, {
+        type: 'error',
+        code: 'PLAYERS_OFFLINE',
+        message: `Menunggu kembali online: ${offline.join(', ')}`,
+      });
+      return;
     }
     if (notReady.length > 0) {
       this.send(client, {
@@ -631,6 +816,7 @@ export class RoomManager {
         isHost: p.id === room.hostId,
         ready: p.ready,
         loaded: p.loaded,
+        connected: p.connected,
         status: p.status,
       });
     }
@@ -686,6 +872,9 @@ export class RoomManager {
     for (const [code, room] of this.rooms.entries()) {
       if (room.updatedAt < cutoff && room.state !== 'playing') {
         this.clearRoomTimers(room);
+        for (const p of room.players.values()) {
+          if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+        }
         this.rooms.delete(code);
       }
     }
