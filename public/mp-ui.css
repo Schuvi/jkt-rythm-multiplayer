@@ -349,6 +349,7 @@ body.mp-match-active #mp-live-hud.show {
 
 .mp-pill.ok { background: #2f9e6a; }
 .mp-pill.warn { background: #d97706; }
+.mp-pill.danger { background: #dc2626; }
 .mp-pill.pink { background: #e0488a; }
 
 .mp-grid-2 {

@@ -1,10 +1,13 @@
 import { randomBytes } from 'node:crypto';
+import { LoadGuard } from './load-guard.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_PLAYERS_LIMIT = 8;
 const LOAD_TIMEOUT_MS = 18_000;
 const START_LEAD_MS = 4_200;
-const SCOREBOARD_TICK_MS = 200;
+const SCOREBOARD_TICK_MS = 500;
+const TELEMETRY_MIN_GAP_MS = 350;
+const STATUS_CODE = { playing: 0, loading: 0, lobby: 0, finished: 1, failed: 2, forfeited: 3 };
 const IDLE_ROOM_TTL_MS = 30 * 60 * 1000;
 const RECONNECT_GRACE_LOBBY_MS = 5 * 60 * 1000; // 5 minutes for mobile multitasking / browser reopen
 const RECONNECT_GRACE_MATCH_MS = 90 * 1000;     // 90 seconds during loading/playing
@@ -45,15 +48,28 @@ function clampNum(v, min, max, fallback = 0) {
 }
 
 export class RoomManager {
-  constructor() {
+  constructor(loadGuard = null) {
     this.rooms = new Map();
     this.clientSeq = 1;
+    this.ownsLoadGuard = !loadGuard;
+    this.loadGuard = loadGuard || new LoadGuard();
     this.cleanupTimer = setInterval(() => this.pruneIdleRooms(), 60_000);
     if (this.cleanupTimer.unref) this.cleanupTimer.unref();
   }
 
+  getActivePlayerCount() {
+    let count = 0;
+    for (const room of this.rooms.values()) count += room.players.size;
+    return count;
+  }
+
+  getPublicServerStatus() {
+    return this.loadGuard.getPublicStatus(this.getActivePlayerCount(), this.rooms.size);
+  }
+
   destroy() {
     clearInterval(this.cleanupTimer);
+    if (this.ownsLoadGuard) this.loadGuard.destroy();
     for (const room of this.rooms.values()) {
       this.clearRoomTimers(room);
       for (const p of room.players.values()) {
@@ -80,6 +96,7 @@ export class RoomManager {
       clientId: initialClient.id,
       playerToken: initialClient.token,
       serverTime: Date.now(),
+      serverStatus: this.getPublicServerStatus(),
     });
 
     ws.on('message', (raw) => {
@@ -187,6 +204,7 @@ export class RoomManager {
           type: 'pong',
           t0: msg.t0,
           serverTime: Date.now(),
+          serverStatus: this.getPublicServerStatus(),
         });
         break;
       }
@@ -254,6 +272,18 @@ export class RoomManager {
   }
 
   createRoom(client, msg, forcedCode = null) {
+    const activePlayers = Math.max(0, this.getActivePlayerCount() - (client.roomCode ? 1 : 0));
+    const admission = this.loadGuard.checkCreateRoom(activePlayers, this.rooms.size);
+    if (!admission.allowed) {
+      this.send(client, {
+        type: 'error',
+        code: admission.code,
+        message: admission.message,
+        serverStatus: this.getPublicServerStatus(),
+      });
+      return null;
+    }
+
     this.removePlayerFromRoom(client, false);
     client.name = sanitizeName(msg.name);
     const desiredCode = forcedCode ? sanitizeCode(forcedCode) : '';
@@ -297,15 +327,27 @@ export class RoomManager {
     const room = this.rooms.get(code);
     if (!room) {
       this.send(client, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'Room tidak ditemukan.' });
-      return;
+      return false;
     }
     if (room.players.size >= room.settings.maxPlayers) {
       this.send(client, { type: 'error', code: 'ROOM_FULL', message: 'Room sudah penuh.' });
-      return;
+      return false;
     }
     if (room.state !== 'lobby' && room.state !== 'results') {
       this.send(client, { type: 'error', code: 'MATCH_IN_PROGRESS', message: 'Match sedang berlangsung, tunggu sebentar.' });
-      return;
+      return false;
+    }
+
+    const activePlayers = Math.max(0, this.getActivePlayerCount() - (client.roomCode ? 1 : 0));
+    const admission = this.loadGuard.checkJoinRoom(activePlayers, this.rooms.size);
+    if (!admission.allowed) {
+      this.send(client, {
+        type: 'error',
+        code: admission.code,
+        message: admission.message,
+        serverStatus: this.getPublicServerStatus(),
+      });
+      return false;
     }
 
     this.removePlayerFromRoom(client, false);
@@ -321,6 +363,7 @@ export class RoomManager {
       text: `${client.name} bergabung ke room.`,
     });
     this.broadcastRoomState(room);
+    return true;
   }
 
   resumeSession(conn, msg) {
@@ -370,9 +413,9 @@ export class RoomManager {
         this.broadcastRoomState(room);
         if (room.state === 'playing') {
           this.send(existing, {
-            type: 'scoreboard',
-            matchId: room.matchId,
-            rows: this.buildRankedRows(room),
+            type: 'sb',
+            m: room.matchId,
+            r: this.buildCompactScoreboardRows(room),
           });
         }
         return;
@@ -381,13 +424,15 @@ export class RoomManager {
       // 2. Room still exists in lobby/results and has space -> rejoin cleanly
       if ((room.state === 'lobby' || room.state === 'results') && room.players.size < room.settings.maxPlayers) {
         conn.client.token = token;
-        this.joinRoom(conn.client, { code, name });
-        this.send(conn.client, {
-          type: 'session_resumed',
-          clientId: conn.client.id,
-          playerToken: conn.client.token,
-          recreated: false,
-        });
+        const ok = this.joinRoom(conn.client, { code, name });
+        if (ok) {
+          this.send(conn.client, {
+            type: 'session_resumed',
+            clientId: conn.client.id,
+            playerToken: conn.client.token,
+            recreated: false,
+          });
+        }
         return;
       }
 
@@ -403,19 +448,21 @@ export class RoomManager {
     if (msg.wasHost) {
       conn.client.token = token;
       const fallback = msg.settings && typeof msg.settings === 'object' ? msg.settings : {};
-      this.createRoom(conn.client, {
+      const recreatedRoom = this.createRoom(conn.client, {
         name,
         songId: fallback.songId,
         fairMode: fallback.fairMode,
         noFail: fallback.noFail,
         maxPlayers: fallback.maxPlayers,
       }, code);
-      this.send(conn.client, {
-        type: 'session_resumed',
-        clientId: conn.client.id,
-        playerToken: conn.client.token,
-        recreated: true,
-      });
+      if (recreatedRoom) {
+        this.send(conn.client, {
+          type: 'session_resumed',
+          clientId: conn.client.id,
+          playerToken: conn.client.token,
+          recreated: true,
+        });
+      }
       return;
     }
 
@@ -649,29 +696,38 @@ export class RoomManager {
       if (!room.scoreDirty) return;
       room.scoreDirty = false;
       this.broadcast(room, {
-        type: 'scoreboard',
-        matchId: room.matchId,
-        rows: this.buildRankedRows(room),
+        type: 'sb',
+        m: room.matchId,
+        r: this.buildCompactScoreboardRows(room),
       });
     }, SCOREBOARD_TICK_MS);
   }
 
   onTelemetry(client, msg) {
     const room = this.getRoomOf(client);
-    if (!room || room.state !== 'playing' || room.matchId !== msg.matchId) return;
+    const matchId = msg.m !== undefined ? msg.m : msg.matchId;
+    if (!room || room.state !== 'playing' || room.matchId !== matchId) return;
     if (client.status === 'finished' || client.status === 'forfeited') return;
 
     const now = Date.now();
-    if (now - client.lastScoreUpdate < 120) return;
+    if (now - client.lastScoreUpdate < TELEMETRY_MIN_GAP_MS) return;
     client.lastScoreUpdate = now;
 
-    client.score = Math.round(clampNum(msg.score, 0, 5_000_000, client.score));
-    client.combo = Math.round(clampNum(msg.combo, 0, 100_000, client.combo));
-    client.maxCombo = Math.max(client.maxCombo, Math.round(clampNum(msg.maxCombo, 0, 100_000, client.combo)));
-    client.acc = Math.round(clampNum(msg.acc, 0, 100, client.acc) * 10) / 10;
-    client.miss = Math.round(clampNum(msg.miss, 0, 100_000, client.miss));
-    client.lifePct = Math.round(clampNum(msg.lifePct, 0, 100, client.lifePct));
-    if (msg.failed && !room.settings.noFail) {
+    const rawScore = msg.s !== undefined ? msg.s : msg.score;
+    const rawCombo = msg.c !== undefined ? msg.c : msg.combo;
+    const rawMaxCombo = msg.mc !== undefined ? msg.mc : msg.maxCombo;
+    const rawAcc = msg.a !== undefined ? msg.a : msg.acc;
+    const rawMiss = msg.x !== undefined ? msg.x : msg.miss;
+    const rawLife = msg.l !== undefined ? msg.l : msg.lifePct;
+    const rawFailed = msg.f !== undefined ? msg.f : msg.failed;
+
+    client.score = Math.round(clampNum(rawScore, 0, 5_000_000, client.score));
+    client.combo = Math.round(clampNum(rawCombo, 0, 100_000, client.combo));
+    client.maxCombo = Math.max(client.maxCombo, Math.round(clampNum(rawMaxCombo, 0, 100_000, client.combo)));
+    client.acc = Math.round(clampNum(rawAcc, 0, 100, client.acc) * 10) / 10;
+    client.miss = Math.round(clampNum(rawMiss, 0, 100_000, client.miss));
+    client.lifePct = Math.round(clampNum(rawLife, 0, 100, client.lifePct));
+    if (rawFailed && !room.settings.noFail) {
       client.status = 'failed';
       this.checkAllFinished(room);
     }
@@ -702,9 +758,9 @@ export class RoomManager {
     room.scoreDirty = true;
 
     this.broadcast(room, {
-      type: 'scoreboard',
-      matchId: room.matchId,
-      rows: this.buildRankedRows(room),
+      type: 'sb',
+      m: room.matchId,
+      r: this.buildCompactScoreboardRows(room),
     });
 
     this.checkAllFinished(room);
@@ -723,9 +779,9 @@ export class RoomManager {
       this.checkAllLoaded(room);
     } else {
       this.broadcast(room, {
-        type: 'scoreboard',
-        matchId: room.matchId,
-        rows: this.buildRankedRows(room),
+        type: 'sb',
+        m: room.matchId,
+        r: this.buildCompactScoreboardRows(room),
       });
       this.checkAllFinished(room);
     }
@@ -775,6 +831,26 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
+  buildCompactScoreboardRows(room) {
+    // Ultra-compact tuple per player: [id, score, combo, acc, statusCode]
+    // ~22 bytes vs ~145 bytes verbose JSON; names & ranks are derived on the client.
+    const sorted = Array.from(room.players.values()).sort((a, b) => {
+      const aForfeit = a.status === 'forfeited' ? 1 : 0;
+      const bForfeit = b.status === 'forfeited' ? 1 : 0;
+      if (aForfeit !== bForfeit) return aForfeit - bForfeit;
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.acc !== a.acc) return b.acc - a.acc;
+      return b.maxCombo - a.maxCombo;
+    });
+    return sorted.map((p) => [
+      p.id,
+      p.score,
+      p.combo,
+      p.acc,
+      STATUS_CODE[p.status] ?? 0,
+    ]);
+  }
+
   buildRankedRows(room, includeStats = false) {
     const rows = [];
     for (const p of room.players.values()) {
@@ -822,6 +898,7 @@ export class RoomManager {
     }
     this.broadcast(room, {
       type: 'room_state',
+      serverStatus: this.getPublicServerStatus(),
       room: {
         code: room.code,
         hostId: room.hostId,

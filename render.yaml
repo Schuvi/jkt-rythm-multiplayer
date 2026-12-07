@@ -14,3 +14,9 @@ services:
         value: https://jeketi-rhythm.web.id
       - key: OFFLOAD_ASSETS
         value: "true"
+      - key: MAX_CONCURRENT_PLAYERS
+        value: "200"
+      - key: MAX_ACTIVE_ROOMS
+        value: "50"
+      - key: MAX_MEMORY_MB
+        value: "400"

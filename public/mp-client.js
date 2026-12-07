@@ -10,7 +10,8 @@
   const LS_MP_SESSION_BACKUP = 'jeketi.mp.session.backup';
   const SESSION_BACKUP_TTL_MS = 30 * 60 * 1000;
   const MAX_CHAT = 40;
-  const TELEMETRY_MS = 250;
+  const TELEMETRY_MS = 550;
+  const STATUS_FROM_CODE = ['playing', 'finished', 'failed', 'forfeited'];
 
   function syncMobileScaleClass() {
     try {
@@ -96,6 +97,7 @@
     reconnectTimer: null,
     reconnectAttempt: 0,
     resumingSession: false,
+    serverStatus: null,
     serverOffsetMs: 0, // serverNow ≈ Date.now() + serverOffsetMs
     rttMs: 0,
     pingSamples: [],
@@ -554,13 +556,12 @@
       state.lastSentKey = key;
       wsSend({
         type: 'telemetry',
-        matchId: state.matchId,
-        score: snap.score,
-        combo: snap.combo,
-        maxCombo: snap.maxCombo,
-        acc: snap.acc,
-        miss: snap.miss,
-        lifePct: snap.lifePct,
+        m: state.matchId,
+        s: snap.score,
+        c: snap.combo,
+        mc: snap.maxCombo,
+        a: snap.acc,
+        x: snap.miss,
       });
     }, TELEMETRY_MS);
   }
@@ -776,17 +777,18 @@
     });
   }
 
-  // Periodic light clock resync while in lobby (never heavy during gameplay)
+  // Periodic light clock resync while in lobby (ws.ping 25s already keeps connection alive)
   setInterval(() => {
     if (state.wsConnected && !state.matchActive) {
       wsSend({ type: 'ping', t0: Date.now() });
     }
-  }, 20_000);
+  }, 45_000);
 
   function handleServerMessage(msg) {
     switch (msg.type) {
       case 'welcome':
         state.clientId = msg.clientId;
+        if (msg.serverStatus) { state.serverStatus = msg.serverStatus; updateServerStatusBadge(); }
         break;
       case 'session_resumed':
         state.clientId = msg.clientId;
@@ -810,9 +812,14 @@
         break;
       case 'pong':
         recordClockSample(msg.t0, msg.serverTime);
-        if (state.modalOpen) updatePingBadge();
+        if (msg.serverStatus) state.serverStatus = msg.serverStatus;
+        if (state.modalOpen) {
+          updatePingBadge();
+          updateServerStatusBadge();
+        }
         break;
       case 'error':
+        if (msg.serverStatus) state.serverStatus = msg.serverStatus;
         state.errorMsg = msg.message || 'Terjadi kesalahan.';
         renderModal();
         break;
@@ -833,6 +840,7 @@
         pushChat({ sys: false, fromName: msg.fromName, text: msg.text });
         break;
       case 'room_state':
+        if (msg.serverStatus) state.serverStatus = msg.serverStatus;
         state.room = msg.room;
         state.resumingSession = false;
         state.errorMsg = '';
@@ -849,6 +857,24 @@
       case 'match_start':
         handleMatchStart(msg);
         break;
+      case 'sb': {
+        const playersById = new Map();
+        if (state.room && Array.isArray(state.room.players)) {
+          state.room.players.forEach((p) => playersById.set(p.id, p.name));
+        }
+        state.liveRows = (Array.isArray(msg.r) ? msg.r : []).map((row, idx) => ({
+          id: row[0],
+          name: playersById.get(row[0]) || row[0],
+          score: row[1] || 0,
+          combo: row[2] || 0,
+          acc: row[3] || 0,
+          status: STATUS_FROM_CODE[row[4]] || 'playing',
+          rank: idx + 1,
+        }));
+        if (state.matchActive) renderLiveHud();
+        else if (state.modalOpen) renderModal();
+        break;
+      }
       case 'scoreboard':
         state.liveRows = Array.isArray(msg.rows) ? msg.rows : [];
         if (state.matchActive) renderLiveHud();
@@ -1243,6 +1269,24 @@
     }
   }
 
+  function formatServerStatus(s) {
+    if (!s) return { text: 'Server: …', cls: 'mp-pill' };
+    const label = s.status === 'full' ? 'Penuh' : s.status === 'busy' ? 'Sibuk' : 'Normal';
+    const tone = s.status === 'full' ? 'danger' : s.status === 'busy' ? 'warn' : 'ok';
+    return {
+      text: `Server: ${s.players}/${s.maxPlayers} · ${label}`,
+      cls: 'mp-pill ' + tone,
+    };
+  }
+
+  function updateServerStatusBadge() {
+    const badge = document.getElementById('mp-srv-badge');
+    if (!badge) return;
+    const f = formatServerStatus(state.serverStatus);
+    badge.textContent = f.text;
+    badge.className = f.cls;
+  }
+
   function renderChatInto(logEl) {
     logEl.textContent = '';
     if (!state.chatLog.length) {
@@ -1275,7 +1319,8 @@
       className: 'mp-pill ' + (state.wsConnected ? 'ok' : 'warn'),
     }, state.wsConnected ? `ONLINE · ${state.rttMs}ms` : 'CONNECTING…');
     statusBar.appendChild(pingBadge);
-    statusBar.appendChild(el('span', null, 'Desktop & Mobile Web Wrapper · Non-Intrusive Mode'));
+    const srvFmt = formatServerStatus(state.serverStatus);
+    statusBar.appendChild(el('span', { id: 'mp-srv-badge', className: srvFmt.cls }, srvFmt.text));
     modalBody.appendChild(statusBar);
 
     if (state.errorMsg) {

@@ -6,24 +6,41 @@ import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
+import { LoadGuard } from './load-guard.js';
 import { RoomManager } from './rooms.js';
+
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+const gzipAsync = promisify(zlib.gzip);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 
+const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const UPSTREAM_ORIGIN = (process.env.UPSTREAM_ORIGIN || 'https://jeketi-rhythm.web.id').replace(/\/+$/, '');
 // Offload heavy static assets (audio, images, charts, CSS, game JS) directly to upstream CDN
 // so Render/hosting bandwidth is only used for HTML wrapper + WebSocket multiplayer (~95% savings).
 const OFFLOAD_ASSETS = process.env.OFFLOAD_ASSETS !== 'false';
+// Short-TTL in-memory cache for rewritten upstream wrapper entrypoints (/, /game.html, /updater.js, /version.js)
+const WRAPPER_CACHE_TTL_MS = (() => {
+  const raw = process.env.UPSTREAM_HTML_CACHE_MS;
+  if (raw === undefined || raw === '') return 45_000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, 300_000) : 45_000;
+})();
+const WRAPPER_STALE_FALLBACK_MS = 10 * 60 * 1000;
 
-// Lightweight in-memory cache for hot small static files (used when OFFLOAD_ASSETS=false or for version.js)
+// Lightweight in-memory cache for hot small static files (used when OFFLOAD_ASSETS=false)
 const CACHE_MAX_ITEMS = 220;
 const CACHE_MAX_BYTES = 512 * 1024;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const assetCache = new Map();
+const localAssetStore = new Map();
+const wrapperUpstreamCache = new Map();
+const wrapperInFlight = new Map();
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -81,32 +98,79 @@ function cacheSet(key, entry) {
   assetCache.set(key, { ...entry, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
-function computeEtag(buf) {
-  return '"' + createHash('sha1').update(buf).digest('base64url').slice(0, 16) + '"';
+async function buildCompressedVariants(buf, opts = {}) {
+  if (buf.length < 512) {
+    return { raw: buf, br: null, gz: null };
+  }
+  const brQuality = opts.brQuality ?? 4;
+  const gzLevel = opts.gzLevel ?? 6;
+  const [br, gz] = await Promise.all([
+    brotliCompressAsync(buf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: brQuality },
+    }),
+    gzipAsync(buf, { level: gzLevel }),
+  ]);
+  return {
+    raw: buf,
+    br: br.length < buf.length ? br : null,
+    gz: gz.length < buf.length ? gz : null,
+  };
 }
 
-function sendCompressed(req, res, status, baseHeaders, buf) {
+function sendVariants(req, res, status, baseHeaders, variants) {
   const headers = { ...baseHeaders };
   const ae = String(req.headers['accept-encoding'] || '');
-  let body = buf;
+  let body = variants.raw;
 
-  if (buf.length >= 512) {
-    if (ae.includes('br')) {
-      body = zlib.brotliCompressSync(buf, {
-        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
-      });
-      headers['content-encoding'] = 'br';
-      headers['vary'] = 'Accept-Encoding';
-    } else if (ae.includes('gzip')) {
-      body = zlib.gzipSync(buf, { level: 6 });
-      headers['content-encoding'] = 'gzip';
-      headers['vary'] = 'Accept-Encoding';
-    }
+  if (variants.br && ae.includes('br')) {
+    body = variants.br;
+    headers['content-encoding'] = 'br';
+    headers['vary'] = 'Accept-Encoding';
+  } else if (variants.gz && ae.includes('gzip')) {
+    body = variants.gz;
+    headers['content-encoding'] = 'gzip';
+    headers['vary'] = 'Accept-Encoding';
   }
 
   headers['content-length'] = String(body.length);
   res.writeHead(status, headers);
   res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+async function loadLocalAsset(pathname) {
+  const meta = LOCAL_FILES.get(pathname);
+  if (!meta) return null;
+
+  const existing = localAssetStore.get(pathname);
+  if (existing && IS_PROD) return existing;
+
+  const fullPath = path.join(PUBLIC_DIR, meta.file);
+  const stat = await fs.stat(fullPath);
+  if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+    return existing;
+  }
+
+  const raw = await fs.readFile(fullPath);
+  const hash = createHash('sha1').update(raw).digest('base64url').slice(0, 12);
+  const etag = `"${hash}"`;
+  const variants = await buildCompressedVariants(raw, {
+    brQuality: IS_PROD ? 11 : 4,
+    gzLevel: IS_PROD ? 9 : 6,
+  });
+  const entry = {
+    type: meta.type,
+    hash,
+    etag,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    variants,
+  };
+  localAssetStore.set(pathname, entry);
+  return entry;
+}
+
+async function warmupLocalAssets() {
+  await Promise.all([...LOCAL_FILES.keys()].map((p) => loadLocalAsset(p)));
 }
 
 function stripThirdPartyAnalytics(html) {
@@ -132,7 +196,7 @@ function rewriteIndexHtml(html) {
   return out;
 }
 
-function rewriteGameHtml(html) {
+function rewriteGameHtml(html, cssHash = '', jsHash = '') {
   let out = stripThirdPartyAnalytics(html);
   // Neutralize service worker registration block cleanly
   out = out.replace(
@@ -160,15 +224,17 @@ function rewriteGameHtml(html) {
     upstreamOrigin: UPSTREAM_ORIGIN,
     offloadAssets: OFFLOAD_ASSETS,
   });
-  const headInject = '\n  <link rel="stylesheet" href="/__mp/mp-ui.css">\n</head>';
+  const cssUrl = cssHash ? `/__mp/mp-ui.css?v=${cssHash}` : '/__mp/mp-ui.css';
+  const jsUrl = jsHash ? `/__mp/mp-client.js?v=${jsHash}` : '/__mp/mp-client.js';
+  const headInject = `\n  <link rel="stylesheet" href="${cssUrl}">\n</head>`;
   const bodyInject =
     `\n  <script>window.__MP_CONFIG=${mpConfig};</script>` +
-    '\n  <script src="/__mp/mp-client.js"></script>\n</body>';
+    `\n  <script src="${jsUrl}"></script>\n</body>`;
 
   if (out.includes('</head>')) {
     out = out.replace('</head>', headInject);
   } else {
-    out = '<link rel="stylesheet" href="/__mp/mp-ui.css">' + out;
+    out = `<link rel="stylesheet" href="${cssUrl}">` + out;
   }
   if (out.includes('</body>')) {
     out = out.replace('</body>', bodyInject);
@@ -216,7 +282,139 @@ function isHtmlPath(pathname) {
   return pathname === '/' || pathname === '/index.html' || pathname === '/game' || pathname === '/game.html';
 }
 
-const roomManager = new RoomManager();
+function getWrapperCacheSpec(pathname) {
+  if (pathname === '/' || pathname === '/index.html') {
+    return { key: 'index', upstreamPath: '/', kind: 'index' };
+  }
+  if (pathname === '/game' || pathname === '/game.html') {
+    return { key: 'game', upstreamPath: '/game.html', kind: 'game' };
+  }
+  if (pathname === '/updater.js') {
+    return { key: 'updater', upstreamPath: '/updater.js', kind: 'updater' };
+  }
+  if (pathname === '/version.js') {
+    return { key: 'version', upstreamPath: '/version.js', kind: 'version' };
+  }
+  return null;
+}
+
+async function getOrFetchWrapperUpstream(spec) {
+  let cssHash = '';
+  let jsHash = '';
+  let assetStamp = '';
+  if (spec.kind === 'game') {
+    const [cssAsset, jsAsset] = await Promise.all([
+      loadLocalAsset('/__mp/mp-ui.css'),
+      loadLocalAsset('/__mp/mp-client.js'),
+    ]);
+    cssHash = cssAsset.hash;
+    jsHash = jsAsset.hash;
+    assetStamp = `${cssHash}:${jsHash}`;
+  }
+
+  const now = Date.now();
+  const cached = wrapperUpstreamCache.get(spec.key);
+  const cacheMatchesStamp = !assetStamp || (cached && cached.assetStamp === assetStamp);
+  if (cached && WRAPPER_CACHE_TTL_MS > 0 && now < cached.expiresAt && cacheMatchesStamp) {
+    return cached;
+  }
+
+  const inflightKey = assetStamp ? `${spec.key}:${assetStamp}` : spec.key;
+  const existingPromise = wrapperInFlight.get(inflightKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const fetchPromise = (async () => {
+    try {
+      const upstreamRes = await fetch(UPSTREAM_ORIGIN + spec.upstreamPath, {
+        method: 'GET',
+        headers: {
+          'user-agent': 'Mozilla/5.0',
+          'accept': spec.kind === 'index' || spec.kind === 'game' ? 'text/html,*/*;q=0.8' : '*/*',
+          'accept-language': 'en-US,en;q=0.9',
+          'referer': UPSTREAM_ORIGIN + '/',
+        },
+        redirect: 'follow',
+      });
+
+      // If upstream temporarily returns 5xx and we have a recent stale entry, keep serving stale
+      if (
+        upstreamRes.status >= 500 &&
+        cached &&
+        cacheMatchesStamp &&
+        Date.now() - cached.fetchedAt <= WRAPPER_STALE_FALLBACK_MS
+      ) {
+        return cached;
+      }
+
+      const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
+      const outHeaders = {};
+      for (const [k, v] of upstreamRes.headers.entries()) {
+        const low = k.toLowerCase();
+        if (HOP_BY_HOP.has(low)) continue;
+        outHeaders[low] = v;
+      }
+
+      let buf;
+      if (spec.kind === 'index' && contentType.includes('text/html')) {
+        const text = rewriteIndexHtml(await upstreamRes.text());
+        buf = Buffer.from(text, 'utf8');
+        outHeaders['content-type'] = 'text/html; charset=utf-8';
+      } else if (spec.kind === 'game' && contentType.includes('text/html')) {
+        const text = rewriteGameHtml(await upstreamRes.text(), cssHash, jsHash);
+        buf = Buffer.from(text, 'utf8');
+        outHeaders['content-type'] = 'text/html; charset=utf-8';
+      } else if (spec.kind === 'updater' && upstreamRes.status === 200) {
+        const text = rewriteUpdaterJs(await upstreamRes.text());
+        buf = Buffer.from(text, 'utf8');
+        outHeaders['content-type'] = 'application/javascript; charset=utf-8';
+      } else {
+        buf = Buffer.from(await upstreamRes.arrayBuffer());
+      }
+
+      let etag = null;
+      if (spec.kind !== 'version' && upstreamRes.status === 200) {
+        etag = '"' + createHash('sha1').update(buf).digest('base64url').slice(0, 12) + '"';
+        outHeaders['cache-control'] = 'no-cache';
+        outHeaders['etag'] = etag;
+      } else {
+        outHeaders['cache-control'] = 'no-store';
+        delete outHeaders['etag'];
+      }
+
+      const variants = await buildCompressedVariants(buf, { brQuality: 5, gzLevel: 6 });
+      const fetchedAt = Date.now();
+      const entry = {
+        status: upstreamRes.status,
+        headers: outHeaders,
+        etag,
+        variants,
+        assetStamp,
+        fetchedAt,
+        expiresAt: fetchedAt + WRAPPER_CACHE_TTL_MS,
+      };
+
+      if (upstreamRes.status === 200 && WRAPPER_CACHE_TTL_MS > 0) {
+        wrapperUpstreamCache.set(spec.key, entry);
+      }
+      return entry;
+    } catch (err) {
+      if (cached && cacheMatchesStamp && Date.now() - cached.fetchedAt <= WRAPPER_STALE_FALLBACK_MS) {
+        return cached;
+      }
+      throw err;
+    }
+  })().finally(() => {
+    wrapperInFlight.delete(inflightKey);
+  });
+
+  wrapperInFlight.set(inflightKey, fetchPromise);
+  return fetchPromise;
+}
+
+const loadGuard = new LoadGuard();
+const roomManager = new RoomManager(loadGuard);
 const startedAt = Date.now();
 
 const server = http.createServer(async (req, res) => {
@@ -224,13 +422,15 @@ const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = urlObj.pathname;
 
-    // 1. Health & diagnostic endpoint
+    // 1. Health & diagnostic endpoint (includes real-time server capacity & load metrics)
     if (pathname === '/__mp/health') {
+      const snap = loadGuard.getSnapshot(roomManager.getActivePlayerCount(), roomManager.rooms.size);
       const body = Buffer.from(JSON.stringify({
         ok: true,
-        rooms: roomManager.rooms.size,
         offloadAssets: OFFLOAD_ASSETS,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+        sockets: wss.clients.size,
+        ...snap,
       }), 'utf8');
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -241,25 +441,27 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 2. Wrapper client assets (with ETag + Brotli/Gzip compression)
-    const localAsset = LOCAL_FILES.get(pathname);
-    if (localAsset) {
-      const fullPath = path.join(PUBLIC_DIR, localAsset.file);
-      const data = await fs.readFile(fullPath);
-      const etag = computeEtag(data);
-      if (req.headers['if-none-match'] === etag) {
+    // 2. Wrapper client assets (pre-loaded & pre-compressed in memory + immutable versioned caching)
+    if (LOCAL_FILES.has(pathname)) {
+      const asset = await loadLocalAsset(pathname);
+      const isVersioned = urlObj.searchParams.get('v') === asset.hash;
+      const cacheControl = isVersioned
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache';
+
+      if (req.headers['if-none-match'] === asset.etag) {
         res.writeHead(304, {
-          'ETag': etag,
-          'Cache-Control': 'no-cache',
+          'ETag': asset.etag,
+          'Cache-Control': cacheControl,
         });
         res.end();
         return;
       }
-      sendCompressed(req, res, 200, {
-        'content-type': localAsset.type,
-        'cache-control': 'no-cache',
-        'etag': etag,
-      }, data);
+      sendVariants(req, res, 200, {
+        'content-type': asset.type,
+        'cache-control': cacheControl,
+        'etag': asset.etag,
+      }, asset.variants);
       return;
     }
 
@@ -324,12 +526,28 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // 6. Short-TTL pre-compressed cache for rewritten wrapper entrypoints (/, /game.html, /updater.js, /version.js)
+    const wrapperSpec = getWrapperCacheSpec(pathname);
+    if (wrapperSpec) {
+      const entry = await getOrFetchWrapperUpstream(wrapperSpec);
+      if (entry.etag && req.headers['if-none-match'] === entry.etag) {
+        res.writeHead(304, {
+          'ETag': entry.etag,
+          'Cache-Control': 'no-cache',
+        });
+        res.end();
+        return;
+      }
+      sendVariants(req, res, entry.status, entry.headers, entry.variants);
+      return;
+    }
+
     const cacheKey = pathname + urlObj.search;
     const hasRange = !!req.headers.range;
     if (!hasRange && req.method === 'GET' && isCacheableStaticPath(pathname)) {
       const cached = cacheGet(cacheKey);
       if (cached) {
-        sendCompressed(req, res, cached.status, cached.headers, cached.body);
+        sendVariants(req, res, cached.status, cached.headers, cached.variants);
         return;
       }
     }
@@ -355,34 +573,11 @@ const server = http.createServer(async (req, res) => {
       redirect: 'follow',
     });
 
-    const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
     const outHeaders = {};
     for (const [k, v] of upstreamRes.headers.entries()) {
       const low = k.toLowerCase();
       if (HOP_BY_HOP.has(low)) continue;
       outHeaders[low] = v;
-    }
-
-    // Handle rewritten HTML & updater.js (compressed via Brotli/Gzip)
-    const needsIndexRewrite = (pathname === '/' || pathname === '/index.html') && contentType.includes('text/html');
-    const needsGameRewrite = (pathname === '/game' || pathname === '/game.html') && contentType.includes('text/html');
-    const needsUpdaterRewrite = pathname === '/updater.js' && upstreamRes.status === 200;
-
-    if (needsIndexRewrite || needsGameRewrite || needsUpdaterRewrite) {
-      let text = await upstreamRes.text();
-      if (needsIndexRewrite) text = rewriteIndexHtml(text);
-      else if (needsGameRewrite) text = rewriteGameHtml(text);
-      else if (needsUpdaterRewrite) text = rewriteUpdaterJs(text);
-
-      const buf = Buffer.from(text, 'utf8');
-      outHeaders['content-type'] = needsUpdaterRewrite
-        ? 'application/javascript; charset=utf-8'
-        : 'text/html; charset=utf-8';
-      outHeaders['cache-control'] = 'no-store';
-      delete outHeaders['etag'];
-
-      sendCompressed(req, res, upstreamRes.status, outHeaders, buf);
-      return;
     }
 
     // Encourage browser caching for immutable media/images/audio when OFFLOAD_ASSETS=false
@@ -391,13 +586,14 @@ const server = http.createServer(async (req, res) => {
       if (!outHeaders['accept-ranges']) outHeaders['accept-ranges'] = 'bytes';
     }
 
-    // Cache small JS/CSS/chart text files in memory
+    // Cache small JS/CSS/chart text files in memory (pre-compressed off the event loop)
     if (!hasRange && req.method === 'GET' && upstreamRes.status === 200 && isCacheableStaticPath(pathname)) {
       const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      const variants = await buildCompressedVariants(buf, { brQuality: 4, gzLevel: 6 });
       if (buf.length <= CACHE_MAX_BYTES) {
-        cacheSet(cacheKey, { status: upstreamRes.status, headers: outHeaders, body: buf });
+        cacheSet(cacheKey, { status: upstreamRes.status, headers: outHeaders, variants });
       }
-      sendCompressed(req, res, upstreamRes.status, outHeaders, buf);
+      sendVariants(req, res, upstreamRes.status, outHeaders, variants);
       return;
     }
 
@@ -439,6 +635,11 @@ server.on('upgrade', (req, socket, head) => {
       socket.destroy();
       return;
     }
+    if (!loadGuard.checkSocketUpgrade(wss.clients.size)) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit('connection', ws, req);
     });
@@ -477,7 +678,11 @@ function getLanAddresses() {
   return out;
 }
 
+await warmupLocalAssets();
+
 server.listen(PORT, HOST, () => {
+  const jsAsset = localAssetStore.get('/__mp/mp-client.js');
+  const cssAsset = localAssetStore.get('/__mp/mp-ui.css');
   console.log(`\n  JEKETI RHYTHM Multiplayer Wrapper ready!`);
   console.log(`  Bind:     http://${HOST}:${PORT}/`);
   console.log(`  Local:    http://localhost:${PORT}/`);
@@ -487,12 +692,21 @@ server.listen(PORT, HOST, () => {
       console.log(`  Network:  http://${lan.address}:${PORT}/  (${lan.name})`);
     }
   }
-  console.log(`  Upstream: ${UPSTREAM_ORIGIN} (offloadAssets=${OFFLOAD_ASSETS})\n`);
+  console.log(`  Limits:   maxPlayers=${loadGuard.maxPlayers}, maxRooms=${loadGuard.maxRooms}, maxMem=${loadGuard.maxMemoryMb}MB`);
+  console.log(`  Upstream: ${UPSTREAM_ORIGIN} (offloadAssets=${OFFLOAD_ASSETS}, htmlCacheMs=${WRAPPER_CACHE_TTL_MS})`);
+  if (jsAsset && cssAsset) {
+    const jsBr = jsAsset.variants.br ? jsAsset.variants.br.length : jsAsset.variants.raw.length;
+    const cssBr = cssAsset.variants.br ? cssAsset.variants.br.length : cssAsset.variants.raw.length;
+    console.log(`  Assets:   mp-client.js=${(jsBr / 1024).toFixed(1)}KB br (v=${jsAsset.hash}), mp-ui.css=${(cssBr / 1024).toFixed(1)}KB br (v=${cssAsset.hash})\n`);
+  } else {
+    console.log('');
+  }
 });
 
 function shutdown() {
   clearInterval(hbInterval);
   roomManager.destroy();
+  loadGuard.destroy();
   wss.close();
   server.close(() => process.exit(0));
 }
