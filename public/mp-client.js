@@ -103,6 +103,10 @@
     pingSamples: [],
     room: null,
     myVotedSongId: null,
+    viewingResults: null,
+    publicRooms: null,
+    publicRoomsLoading: false,
+    lastExplorerFetchAt: 0,
     rouletteToken: 0,
     chatLog: [],
     modalOpen: false,
@@ -491,6 +495,7 @@
     state.matchId = msg.matchId;
     state.matchSettings = msg.settings || { fairMode: true, noFail: true };
     state.matchFinishedLocal = false;
+    state.viewingResults = null;
     state.liveRows = [];
     state.reopenAfterOptions = false;
     try {
@@ -800,6 +805,14 @@
       case 'welcome':
         state.clientId = msg.clientId;
         if (msg.serverStatus) { state.serverStatus = msg.serverStatus; updateServerStatusBadge(); }
+        if (state.modalOpen && !state.room && !state.matchActive) {
+          requestPublicRooms(false);
+        }
+        break;
+      case 'public_rooms':
+        state.publicRooms = Array.isArray(msg.rooms) ? msg.rooms : [];
+        state.publicRoomsLoading = false;
+        renderExplorerListDom();
         break;
       case 'session_resumed':
         state.clientId = msg.clientId;
@@ -819,6 +832,7 @@
         state.resumingSession = false;
         state.room = null;
         state.myVotedSongId = null;
+        state.viewingResults = null;
         clearRoomSession();
         hideSyncBanner();
         updateLaunchBtnState();
@@ -843,6 +857,7 @@
       case 'kicked':
         state.room = null;
         state.myVotedSongId = null;
+        state.viewingResults = null;
         clearRoomSession();
         state.errorMsg = msg.message || 'Kamu dikeluarkan dari room.';
         if (state.matchActive) exitGameCleanly();
@@ -905,8 +920,9 @@
         else if (state.modalOpen) renderModal();
         break;
       case 'match_complete':
+        state.viewingResults = msg;
+        state.matchFinishedLocal = false;
         if (state.room) {
-          state.room.state = 'results';
           state.room.lastResults = msg;
         }
         if (state.matchActive) {
@@ -1445,15 +1461,80 @@
       modalBody.appendChild(el('div', { className: 'mp-error' }, state.errorMsg));
     }
 
-    if (!state.room) {
+    if (state.viewingResults) {
+      renderResultsView(state.viewingResults);
+    } else if (!state.room) {
       renderHomeView();
-    } else if (state.room.state === 'results' && state.room.lastResults) {
-      renderResultsView();
     } else if (state.room.state === 'playing' && state.matchFinishedLocal) {
       renderWaitingView();
     } else {
       renderLobbyView();
     }
+  }
+
+  function requestPublicRooms(force) {
+    if (state.room || state.matchActive) return;
+    const now = Date.now();
+    if (!force && now - state.lastExplorerFetchAt < 1500) return;
+    state.lastExplorerFetchAt = now;
+    state.publicRoomsLoading = true;
+    renderExplorerListDom();
+    connectWs(() => {
+      wsSend({ type: 'list_rooms' });
+    });
+  }
+
+  function renderExplorerListDom() {
+    const box = document.getElementById('mp-explorer-list');
+    if (!box) return;
+    box.textContent = '';
+
+    if (state.publicRoomsLoading && !state.publicRooms) {
+      box.appendChild(el('div', { className: 'mp-explorer-empty' }, 'Memuat room publik…'));
+      return;
+    }
+
+    const rooms = Array.isArray(state.publicRooms) ? state.publicRooms : [];
+    if (!rooms.length) {
+      box.appendChild(el('div', { className: 'mp-explorer-empty' }, 'Belum ada room publik aktif. Buat room publik baru atau gabung lewat kode!'));
+      return;
+    }
+
+    rooms.forEach((r) => {
+      const row = el('div', { className: 'mp-explorer-row' });
+      const info = el('div', { className: 'mp-explorer-info' });
+      info.appendChild(el('div', { className: 'mp-explorer-title' }, r.n || `Room ${r.h}`));
+
+      const meta = el('div', { className: 'mp-explorer-meta' });
+      meta.appendChild(el('span', null, `Host: ${r.h}`));
+      meta.appendChild(el('span', null, `· ${r.p}/${r.m}`));
+      meta.appendChild(el('span', null, r.f ? '· Fair' : '· Cards'));
+      if (r.nf) meta.appendChild(el('span', null, '· No-Fail'));
+      meta.appendChild(el('span', null, r.s === 0 ? '· Lobby' : '· Main'));
+      info.appendChild(meta);
+      row.appendChild(info);
+
+      const canJoin = r.s === 0 && r.p < r.m;
+      const btn = el(
+        'button',
+        { className: 'mp-btn ' + (canJoin ? 'green' : 'gray') + ' sm', type: 'button' },
+        r.s !== 0 ? 'MAIN' : (r.p >= r.m ? 'PENUH' : 'GABUNG')
+      );
+      btn.disabled = !canJoin;
+      btn.addEventListener('click', () => {
+        unlockAudioFromGesture();
+        const nameEl = document.getElementById('mp-home-name');
+        const nick = (nameEl && nameEl.value.trim()) || getSavedName() || 'Player';
+        setSavedName(nick);
+        state.pendingInviteCode = '';
+        state.chatLog = [];
+        connectWs(() => {
+          wsSend({ type: 'join_room', code: r.c, name: nick, playerToken: state.playerToken });
+        });
+      });
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
   }
 
   function renderHomeView() {
@@ -1462,6 +1543,7 @@
     const namePanel = el('div', { className: 'mp-panel' });
     namePanel.appendChild(el('div', { className: 'mp-label' }, 'Nickname Pemain'));
     const nameInput = el('input', {
+      id: 'mp-home-name',
       className: 'mp-input',
       type: 'text',
       maxlength: '12',
@@ -1476,7 +1558,17 @@
     // Create Room card
     const createPanel = el('div', { className: 'mp-panel' });
     createPanel.appendChild(el('div', { className: 'mp-label' }, 'Buat Room Baru'));
-    createPanel.appendChild(el('div', { style: 'font-size:13px;opacity:.8;' }, 'Pilih dari 93 lagu JKT48, atur Fair Mode / No-Fail, lalu bagikan kode ke teman.'));
+    const roomNameInput = el('input', {
+      className: 'mp-input',
+      type: 'text',
+      maxlength: '24',
+      placeholder: 'Nama Room (opsional)',
+    });
+    const pubLbl = el('label', { className: 'mp-toggle' });
+    const pubChk = el('input', { type: 'checkbox' });
+    pubChk.checked = true;
+    pubLbl.appendChild(pubChk);
+    pubLbl.appendChild(document.createTextNode('Room Publik (Room Explorer)'));
     const createBtn = el('button', { className: 'mp-btn primary', type: 'button' }, 'BUAT ROOM');
     createBtn.addEventListener('click', () => {
       unlockAudioFromGesture();
@@ -1488,6 +1580,8 @@
         wsSend({
           type: 'create_room',
           name: nick,
+          roomName: roomNameInput.value.trim(),
+          isPublic: pubChk.checked,
           playerToken: state.playerToken,
           songId: firstSong ? firstSong.id : 'ayo_senyumlah',
           fairMode: true,
@@ -1495,11 +1589,13 @@
         });
       });
     });
+    createPanel.appendChild(roomNameInput);
+    createPanel.appendChild(pubLbl);
     createPanel.appendChild(createBtn);
 
     // Join Room card
     const joinPanel = el('div', { className: 'mp-panel' });
-    joinPanel.appendChild(el('div', { className: 'mp-label' }, 'Gabung Room'));
+    joinPanel.appendChild(el('div', { className: 'mp-label' }, 'Gabung Pakai Kode'));
     const codeInput = el('input', {
       className: 'mp-input code',
       type: 'text',
@@ -1534,6 +1630,23 @@
     grid.appendChild(joinPanel);
     modalBody.appendChild(grid);
 
+    // Room Explorer (On-demand Public Rooms — zero polling during gameplay!)
+    const explorerPanel = el('div', { className: 'mp-panel' });
+    const explorerHead = el('div', { className: 'mp-explorer-head' });
+    explorerHead.appendChild(el('div', { className: 'mp-label' }, 'Room Explorer (Publik)'));
+    const refreshBtn = el('button', { className: 'mp-btn blue sm', type: 'button' }, '🔄 Refresh');
+    refreshBtn.addEventListener('click', () => requestPublicRooms(true));
+    explorerHead.appendChild(refreshBtn);
+    explorerPanel.appendChild(explorerHead);
+
+    const explorerList = el('div', { id: 'mp-explorer-list', className: 'mp-explorer-list' });
+    explorerPanel.appendChild(explorerList);
+    modalBody.appendChild(explorerPanel);
+    renderExplorerListDom();
+    if (state.wsConnected && Date.now() - state.lastExplorerFetchAt > 4000) {
+      requestPublicRooms(false);
+    }
+
     const settingsPanel = buildGameSettingsPanel();
     if (settingsPanel) modalBody.appendChild(settingsPanel);
 
@@ -1555,7 +1668,9 @@
     // Room Code + Share Link
     const codeBox = el('div', { className: 'mp-code-box' });
     const left = el('div');
-    left.appendChild(el('div', { className: 'mp-label' }, 'Kode Room'));
+    const visText = room.settings.isPublic ? '🌐 PUBLIK' : '🔒 PRIVAT';
+    const titlePrefix = room.settings.roomName ? `${room.settings.roomName} · ` : '';
+    left.appendChild(el('div', { className: 'mp-label' }, `${titlePrefix}${visText}`));
     left.appendChild(el('div', { className: 'mp-code-val' }, room.code));
     codeBox.appendChild(left);
 
@@ -1569,6 +1684,14 @@
     });
     shareRow.appendChild(copyCodeBtn);
     shareRow.appendChild(copyLinkBtn);
+    if (room.lastResults) {
+      const lastResBtn = el('button', { className: 'mp-btn gray sm', type: 'button' }, '🏆 Hasil Terakhir');
+      lastResBtn.addEventListener('click', () => {
+        state.viewingResults = room.lastResults;
+        renderModal();
+      });
+      shareRow.appendChild(lastResBtn);
+    }
     codeBox.appendChild(shareRow);
     modalBody.appendChild(codeBox);
 
@@ -1660,6 +1783,15 @@
 
     // Rule Toggles (Host controlled)
     const rulesRow = el('div', { className: 'mp-row' });
+
+    const pubRoomLbl = el('label', { className: 'mp-toggle' });
+    const pubRoomChk = el('input', { type: 'checkbox' });
+    pubRoomChk.checked = !!room.settings.isPublic;
+    pubRoomChk.disabled = !isHost;
+    pubRoomChk.addEventListener('change', () => wsSend({ type: 'update_settings', isPublic: pubRoomChk.checked }));
+    pubRoomLbl.appendChild(pubRoomChk);
+    pubRoomLbl.appendChild(document.createTextNode('Room Publik'));
+
     const fairLbl = el('label', { className: 'mp-toggle' });
     const fairChk = el('input', { type: 'checkbox' });
     fairChk.checked = !!room.settings.fairMode;
@@ -1688,6 +1820,7 @@
     maxSel.addEventListener('change', () => wsSend({ type: 'update_settings', maxPlayers: Number(maxSel.value) }));
     maxLbl.appendChild(maxSel);
 
+    rulesRow.appendChild(pubRoomLbl);
     rulesRow.appendChild(fairLbl);
     rulesRow.appendChild(nfLbl);
     rulesRow.appendChild(maxLbl);
@@ -1827,11 +1960,9 @@
     modalBody.appendChild(panel);
   }
 
-  function renderResultsView() {
+  function renderResultsView(res) {
     const room = state.room;
-    const res = room.lastResults;
     const song = findSongById(res.songId);
-    const isHost = room.hostId === state.clientId;
 
     modalTitle.textContent = 'HASIL MULTIPLAYER';
 
@@ -1875,19 +2006,20 @@
       clearRoomSession();
       wsSend({ type: 'leave_room' });
       state.room = null;
+      state.myVotedSongId = null;
+      state.viewingResults = null;
       updateLaunchBtnState();
       renderModal();
     });
     modalFooter.appendChild(leaveBtn);
 
-    if (isHost) {
-      const backBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'KEMBALI KE LOBBY');
+    if (room) {
+      const backBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'KEMBALI KE ROOM');
       backBtn.addEventListener('click', () => {
-        wsSend({ type: 'return_lobby' });
+        state.viewingResults = null;
+        renderModal();
       });
       modalFooter.appendChild(backBtn);
-    } else {
-      modalFooter.appendChild(el('span', { style: 'font-size:13px;font-weight:700;opacity:.75;' }, 'Menunggu Host kembali ke lobby…'));
     }
   }
 

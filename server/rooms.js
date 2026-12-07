@@ -12,6 +12,17 @@ const IDLE_ROOM_TTL_MS = 30 * 60 * 1000;
 const RECONNECT_GRACE_LOBBY_MS = 5 * 60 * 1000; // 5 minutes for mobile multitasking / browser reopen
 const RECONNECT_GRACE_MATCH_MS = 90 * 1000;     // 90 seconds during loading/playing
 const MAX_NAME_LEN = 12;
+const MAX_ROOM_NAME_LEN = 24;
+const PUBLIC_ROOMS_CACHE_MS = 2_000;
+const LIST_ROOMS_MIN_GAP_MS = 1_200;
+
+function sanitizeRoomName(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[^\p{L}\p{N}_\- !.?&]/gu, '')
+    .slice(0, MAX_ROOM_NAME_LEN)
+    .trim();
+}
 
 function generateRoomCode(existing) {
   for (let attempt = 0; attempt < 40; attempt++) {
@@ -53,6 +64,7 @@ export class RoomManager {
     this.clientSeq = 1;
     this.ownsLoadGuard = !loadGuard;
     this.loadGuard = loadGuard || new LoadGuard();
+    this.publicRoomsCache = { json: null, expiresAt: 0 };
     this.cleanupTimer = setInterval(() => this.pruneIdleRooms(), 60_000);
     if (this.cleanupTimer.unref) this.cleanupTimer.unref();
   }
@@ -147,6 +159,7 @@ export class RoomManager {
       stats: null,
       finishedAt: null,
       lastScoreUpdate: 0,
+      lastListRoomsAt: 0,
     };
   }
 
@@ -175,6 +188,7 @@ export class RoomManager {
     if (client.disconnectTimer.unref) client.disconnectTimer.unref();
 
     room.updatedAt = Date.now();
+    this.invalidatePublicRoomsCache();
     this.broadcastRoomState(room);
   }
 
@@ -207,6 +221,10 @@ export class RoomManager {
           serverTime: Date.now(),
           serverStatus: this.getPublicServerStatus(),
         });
+        break;
+      }
+      case 'list_rooms': {
+        this.handleListRooms(client);
         break;
       }
       case 'create_room': {
@@ -305,6 +323,8 @@ export class RoomManager {
       startAt: null,
       settings: {
         songId,
+        roomName: sanitizeRoomName(msg.roomName),
+        isPublic: !!msg.isPublic,
         fairMode: msg.fairMode !== undefined ? !!msg.fairMode : true,
         noFail: msg.noFail !== undefined ? !!msg.noFail : true,
         maxPlayers: clampNum(msg.maxPlayers, 2, MAX_PLAYERS_LIMIT, MAX_PLAYERS_LIMIT),
@@ -324,6 +344,7 @@ export class RoomManager {
     client.roomCode = code;
     room.players.set(client.id, client);
     this.rooms.set(code, room);
+    this.invalidatePublicRoomsCache();
 
     this.broadcastRoomState(room);
     return room;
@@ -365,6 +386,7 @@ export class RoomManager {
     client.roomCode = code;
     room.players.set(client.id, client);
     room.updatedAt = Date.now();
+    this.invalidatePublicRoomsCache();
 
     this.broadcast(room, {
       type: 'system_notice',
@@ -412,6 +434,7 @@ export class RoomManager {
         }
 
         room.updatedAt = Date.now();
+        this.invalidatePublicRoomsCache();
         this.send(existing, {
           type: 'session_resumed',
           clientId: existing.id,
@@ -460,6 +483,8 @@ export class RoomManager {
       const recreatedRoom = this.createRoom(conn.client, {
         name,
         songId: fallback.songId,
+        roomName: fallback.roomName,
+        isPublic: fallback.isPublic,
         fairMode: fallback.fairMode,
         noFail: fallback.noFail,
         maxPlayers: fallback.maxPlayers,
@@ -491,6 +516,7 @@ export class RoomManager {
     const wasName = client.name;
     room.players.delete(client.id);
     room.updatedAt = Date.now();
+    this.invalidatePublicRoomsCache();
 
     if (room.players.size === 0) {
       this.clearRoomTimers(room);
@@ -613,6 +639,12 @@ export class RoomManager {
     if (typeof msg.songId === 'string' && msg.songId.trim()) {
       room.settings.songId = msg.songId.trim().slice(0, 80);
     }
+    if (typeof msg.isPublic === 'boolean') {
+      room.settings.isPublic = msg.isPublic;
+    }
+    if (typeof msg.roomName === 'string') {
+      room.settings.roomName = sanitizeRoomName(msg.roomName);
+    }
     if (typeof msg.fairMode === 'boolean') {
       room.settings.fairMode = msg.fairMode;
     }
@@ -627,6 +659,7 @@ export class RoomManager {
       room.lastResults = null;
     }
     room.updatedAt = Date.now();
+    this.invalidatePublicRoomsCache();
     this.broadcastRoomState(room);
   }
 
@@ -712,6 +745,7 @@ export class RoomManager {
     }
 
     this.broadcastRoomState(room);
+    this.invalidatePublicRoomsCache();
     this.broadcast(room, {
       type: 'match_prepare',
       matchId: room.matchId,
@@ -900,7 +934,6 @@ export class RoomManager {
     }
 
     this.clearRoomTimers(room);
-    room.state = 'results';
     room.updatedAt = Date.now();
 
     const rankings = this.buildRankedRows(room, true);
@@ -911,14 +944,21 @@ export class RoomManager {
       rankings,
     };
 
+    // Transition room back to lobby immediately while keeping lastResults intact;
+    // each client decides independently when to dismiss the leaderboard and return to lobby.
+    room.state = 'lobby';
+    room.lastVoteResult = null;
     for (const p of room.players.values()) {
+      this.resetPlayerMatchState(p, 'lobby');
       p.ready = p.id === room.hostId;
+      p.votedSongId = null;
     }
 
     this.broadcast(room, {
       type: 'match_complete',
       ...room.lastResults,
     });
+    this.invalidatePublicRoomsCache();
     this.broadcastRoomState(room);
   }
 
@@ -1026,6 +1066,63 @@ export class RoomManager {
     client.stats = null;
     client.finishedAt = null;
     client.lastScoreUpdate = 0;
+  }
+
+  invalidatePublicRoomsCache() {
+    this.publicRoomsCache.json = null;
+    this.publicRoomsCache.expiresAt = 0;
+  }
+
+  getPublicRoomsJson() {
+    const now = Date.now();
+    if (this.publicRoomsCache.json && now < this.publicRoomsCache.expiresAt) {
+      return this.publicRoomsCache.json;
+    }
+
+    const list = [];
+    for (const room of this.rooms.values()) {
+      if (!room.settings.isPublic) continue;
+      const host = room.players.get(room.hostId);
+      // Hide rooms whose host is currently offline/multitasking so public joiners don't hit AFK rooms
+      if (!host || !host.connected) continue;
+      list.push({
+        c: room.code,
+        n: room.settings.roomName || '',
+        h: host.name,
+        p: room.players.size,
+        m: room.settings.maxPlayers,
+        s: room.state === 'lobby' ? 0 : 1, // 0=lobby, 1=loading/playing
+        f: room.settings.fairMode ? 1 : 0,
+        nf: room.settings.noFail ? 1 : 0,
+      });
+    }
+
+    // Sort: joinable lobby rooms first -> higher player count first -> full/playing rooms last
+    list.sort((a, b) => {
+      const aOpen = (a.s === 0 && a.p < a.m) ? 0 : 1;
+      const bOpen = (b.s === 0 && b.p < b.m) ? 0 : 1;
+      if (aOpen !== bOpen) return aOpen - bOpen;
+      if (a.s !== b.s) return a.s - b.s;
+      return b.p - a.p;
+    });
+
+    const json = JSON.stringify({
+      type: 'public_rooms',
+      rooms: list,
+    });
+    this.publicRoomsCache.json = json;
+    this.publicRoomsCache.expiresAt = now + PUBLIC_ROOMS_CACHE_MS;
+    return json;
+  }
+
+  handleListRooms(client) {
+    if (!client || !client.ws || client.ws.readyState !== 1) return;
+    const now = Date.now();
+    if (now - client.lastListRoomsAt < LIST_ROOMS_MIN_GAP_MS) return;
+    client.lastListRoomsAt = now;
+    try {
+      client.ws.send(this.getPublicRoomsJson());
+    } catch {}
   }
 
   getRoomOf(client) {

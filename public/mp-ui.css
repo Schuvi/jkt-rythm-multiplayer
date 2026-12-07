@@ -926,6 +926,65 @@ body.mp-match-active #mp-live-hud.show {
   color: #9a3412;
 }
 
+/* Room Explorer (Public Rooms) */
+.mp-explorer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mp-explorer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 175px;
+  overflow-y: auto;
+}
+
+.mp-explorer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(224, 72, 138, 0.07);
+  border: 1.5px solid rgba(224, 72, 138, 0.16);
+}
+
+.mp-explorer-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.mp-explorer-title {
+  font-size: 14px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-explorer-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.78;
+}
+
+.mp-explorer-empty {
+  padding: 12px 6px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+
 .mp-sync-list {
   display: flex;
   flex-wrap: wrap;
@@ -1227,6 +1286,26 @@ html.mp-mobile-virtual .mp-player-vote {
 }
 html.mp-mobile-virtual .mp-footer-hint {
   font-size: 20px;
+}
+html.mp-mobile-virtual .mp-explorer-list {
+  max-height: 270px;
+  gap: 10px;
+}
+html.mp-mobile-virtual .mp-explorer-row {
+  padding: 13px 16px;
+  border-radius: 16px;
+  border-width: 2.5px;
+}
+html.mp-mobile-virtual .mp-explorer-title {
+  font-size: 24px;
+}
+html.mp-mobile-virtual .mp-explorer-meta {
+  font-size: 18px;
+  gap: 8px;
+}
+html.mp-mobile-virtual .mp-explorer-empty {
+  font-size: 21px;
+  padding: 18px 8px;
 }
 html.mp-mobile-virtual .mp-sync-list {
   gap: 10px;
