@@ -20,3 +20,5 @@ services:
         value: "50"
       - key: MAX_MEMORY_MB
         value: "400"
+      - key: AFK_TIMEOUT_MS
+        value: "900000"

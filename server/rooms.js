@@ -9,6 +9,12 @@ const SCOREBOARD_TICK_MS = 500;
 const TELEMETRY_MIN_GAP_MS = 350;
 const STATUS_CODE = { playing: 0, loading: 0, lobby: 0, finished: 1, failed: 2, forfeited: 3 };
 const IDLE_ROOM_TTL_MS = 30 * 60 * 1000;
+const AFK_TIMEOUT_MS = (() => {
+  const raw = process.env.AFK_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return 15 * 60 * 1000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 200 ? Math.min(n, 24 * 60 * 60 * 1000) : 15 * 60 * 1000;
+})();
 const RECONNECT_GRACE_LOBBY_MS = 5 * 60 * 1000; // 5 minutes for mobile multitasking / browser reopen
 const RECONNECT_GRACE_MATCH_MS = 90 * 1000;     // 90 seconds during loading/playing
 const MAX_NAME_LEN = 12;
@@ -61,11 +67,13 @@ function clampNum(v, min, max, fallback = 0) {
 export class RoomManager {
   constructor(loadGuard = null) {
     this.rooms = new Map();
+    this.clients = new Set();
     this.clientSeq = 1;
     this.ownsLoadGuard = !loadGuard;
     this.loadGuard = loadGuard || new LoadGuard();
     this.publicRoomsCache = { json: null, expiresAt: 0 };
-    this.cleanupTimer = setInterval(() => this.pruneIdleRooms(), 60_000);
+    const sweepMs = Math.min(30_000, Math.max(150, Math.floor(AFK_TIMEOUT_MS / 2)));
+    this.cleanupTimer = setInterval(() => this.sweepIdleAndAfk(), sweepMs);
     if (this.cleanupTimer.unref) this.cleanupTimer.unref();
   }
 
@@ -89,6 +97,7 @@ export class RoomManager {
       }
     }
     this.rooms.clear();
+    this.clients.clear();
   }
 
   attachSocket(ws) {
@@ -99,6 +108,7 @@ export class RoomManager {
 
     const initialClient = this.createClientObject(ws);
     conn.client = initialClient;
+    this.clients.add(initialClient);
 
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
@@ -160,6 +170,7 @@ export class RoomManager {
       finishedAt: null,
       lastScoreUpdate: 0,
       lastListRoomsAt: 0,
+      lastActivityAt: Date.now(),
     };
   }
 
@@ -172,7 +183,10 @@ export class RoomManager {
     client.connected = false;
 
     const room = this.getRoomOf(client);
-    if (!room) return;
+    if (!room) {
+      this.clients.delete(client);
+      return;
+    }
 
     const graceMs = (room.state === 'playing' || room.state === 'loading')
       ? RECONNECT_GRACE_MATCH_MS
@@ -213,6 +227,10 @@ export class RoomManager {
 
   handleMessage(conn, msg) {
     const client = conn.client;
+    // Track genuine user activity (automatic background 'ping' must NOT keep an AFK user alive)
+    if (msg.type !== 'ping') {
+      client.lastActivityAt = Date.now();
+    }
     switch (msg.type) {
       case 'ping': {
         this.send(client, {
@@ -424,10 +442,14 @@ export class RoomManager {
         }
         // Close previous superseded socket silently if still open
         const prevWs = existing.ws;
+        const staleClient = conn.client;
         existing.ws = conn.ws;
         existing.connected = true;
+        existing.lastActivityAt = Date.now();
         if (name) existing.name = name;
         conn.client = existing;
+        if (staleClient && staleClient !== existing) this.clients.delete(staleClient);
+        this.clients.add(existing);
 
         if (prevWs && prevWs !== conn.ws && prevWs.readyState <= 1) {
           try { prevWs.close(4001, 'Session resumed on new connection'); } catch {}
@@ -503,7 +525,7 @@ export class RoomManager {
     this.send(conn.client, { type: 'session_expired', reason: 'ROOM_CLOSED' });
   }
 
-  removePlayerFromRoom(client, timedOut) {
+  removePlayerFromRoom(client, timedOut, customReason = null) {
     if (client.disconnectTimer) {
       clearTimeout(client.disconnectTimer);
       client.disconnectTimer = null;
@@ -511,6 +533,7 @@ export class RoomManager {
     if (!client.roomCode) return;
     const room = this.rooms.get(client.roomCode);
     client.roomCode = null;
+    if (!client.connected) this.clients.delete(client);
     if (!room) return;
 
     const wasName = client.name;
@@ -524,6 +547,7 @@ export class RoomManager {
       return;
     }
 
+    const reasonText = customReason || (timedOut ? 'terputus' : 'keluar');
     if (room.hostId === client.id) {
       // Prefer a currently connected player as the new host
       let nextHost = null;
@@ -536,13 +560,13 @@ export class RoomManager {
         nextHost.ready = true;
         this.broadcast(room, {
           type: 'system_notice',
-          text: `${wasName} ${timedOut ? 'terputus' : 'keluar'}. ${nextHost.name} sekarang menjadi Host.`,
+          text: `${wasName} ${reasonText}. ${nextHost.name} sekarang menjadi Host.`,
         });
       }
     } else {
       this.broadcast(room, {
         type: 'system_notice',
-        text: `${wasName} ${timedOut ? 'terputus' : 'keluar'} dari room.`,
+        text: `${wasName} ${reasonText} dari room.`,
       });
     }
 
@@ -1140,15 +1164,69 @@ export class RoomManager {
     }
   }
 
-  pruneIdleRooms() {
-    const cutoff = Date.now() - IDLE_ROOM_TTL_MS;
+  sweepIdleAndAfk() {
+    const now = Date.now();
+    const afkCutoff = now - AFK_TIMEOUT_MS;
+    const mins = Math.max(1, Math.round(AFK_TIMEOUT_MS / 60_000));
+
+    // 1. Auto-kick AFK connected clients (never during active playing/loading matches)
+    for (const client of Array.from(this.clients)) {
+      if (!client.connected) {
+        if (!client.roomCode) this.clients.delete(client);
+        continue;
+      }
+      if (client.lastActivityAt >= afkCutoff) continue;
+
+      const room = this.getRoomOf(client);
+      if (room && (room.state === 'playing' || room.state === 'loading')) {
+        // Never kick players who are actively playing or loading a song
+        continue;
+      }
+
+      const inRoom = !!room;
+      const ws = client.ws;
+      this.send(client, {
+        type: 'afk_disconnected',
+        inRoom,
+        message: inRoom
+          ? `Kamu dikeluarkan dari room karena tidak aktif (AFK) selama ${mins} menit.`
+          : `Koneksi multiplayer diputus otomatis karena tidak aktif (AFK) selama ${mins} menit.`,
+      });
+
+      client.ws = null;
+      client.connected = false;
+      this.clients.delete(client);
+      if (inRoom) {
+        this.removePlayerFromRoom(client, false, 'dikeluarkan (AFK)');
+      }
+      if (ws && ws.readyState <= 1) {
+        try { ws.close(4002, 'AFK timeout'); } catch {}
+      }
+    }
+
+    // 2. Prune stale rooms that somehow outlived IDLE_ROOM_TTL_MS
+    const roomCutoff = now - IDLE_ROOM_TTL_MS;
     for (const [code, room] of this.rooms.entries()) {
-      if (room.updatedAt < cutoff && room.state !== 'playing') {
+      if (room.updatedAt < roomCutoff && room.state !== 'playing') {
         this.clearRoomTimers(room);
         for (const p of room.players.values()) {
           if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+          const ws = p.ws;
+          this.send(p, {
+            type: 'afk_disconnected',
+            inRoom: true,
+            message: 'Room ditutup otomatis karena tidak ada aktivitas.',
+          });
+          p.roomCode = null;
+          p.ws = null;
+          p.connected = false;
+          this.clients.delete(p);
+          if (ws && ws.readyState <= 1) {
+            try { ws.close(4002, 'Room idle timeout'); } catch {}
+          }
         }
         this.rooms.delete(code);
+        this.invalidatePublicRoomsCache();
       }
     }
   }

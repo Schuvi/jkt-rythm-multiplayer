@@ -739,12 +739,12 @@
       if (!hasSaved) {
         state.room = null;
         hideSyncBanner();
-      } else if (ev && ev.code !== 4001) {
+      } else if (ev && ev.code !== 4001 && ev.code !== 4002) {
         // Keep room UI intact and auto-reconnect (e.g. mobile multitasking to WhatsApp)
         scheduleSessionReconnect();
       }
       updateLaunchBtnState();
-      if (state.modalOpen) {
+      if (state.modalOpen && (!ev || ev.code !== 4002)) {
         state.errorMsg = hasSaved
           ? 'Menyambung ulang ke room…'
           : 'Koneksi ke server multiplayer terputus.';
@@ -853,6 +853,21 @@
         if (msg.serverStatus) state.serverStatus = msg.serverStatus;
         state.errorMsg = msg.message || 'Terjadi kesalahan.';
         renderModal();
+        break;
+      case 'afk_disconnected':
+        clearReconnectTimer();
+        clearRoomSession();
+        state.resumingSession = false;
+        state.room = null;
+        state.myVotedSongId = null;
+        state.viewingResults = null;
+        state.errorMsg = msg.message || 'Koneksi diputus karena AFK.';
+        hideSyncBanner();
+        updateLaunchBtnState();
+        if (msg.inRoom || state.modalOpen) {
+          openModal();
+          renderModal();
+        }
         break;
       case 'kicked':
         state.room = null;
