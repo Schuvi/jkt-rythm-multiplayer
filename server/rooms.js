@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { LoadGuard } from './load-guard.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -132,6 +132,7 @@ export class RoomManager {
       name: 'Player',
       roomCode: null,
       ready: false,
+      votedSongId: null,
       loaded: false,
       status: 'lobby', // lobby | loading | playing | finished | failed | forfeited
       score: 0,
@@ -230,6 +231,10 @@ export class RoomManager {
         this.setReady(client, !!msg.ready);
         break;
       }
+      case 'vote_song': {
+        this.voteSong(client, msg.songId);
+        break;
+      }
       case 'update_settings': {
         this.updateSettings(client, msg);
         break;
@@ -308,12 +313,14 @@ export class RoomManager {
       scoreDirty: false,
       scoreboardTimer: null,
       loadTimer: null,
+      lastVoteResult: null,
       lastResults: null,
       updatedAt: Date.now(),
     };
 
     this.resetPlayerMatchState(client, 'lobby');
     client.ready = true;
+    client.votedSongId = null;
     client.roomCode = code;
     room.players.set(client.id, client);
     this.rooms.set(code, room);
@@ -354,6 +361,7 @@ export class RoomManager {
     client.name = sanitizeName(msg.name);
     this.resetPlayerMatchState(client, 'lobby');
     client.ready = false;
+    client.votedSongId = null;
     client.roomCode = code;
     room.players.set(client.id, client);
     room.updatedAt = Date.now();
@@ -408,6 +416,7 @@ export class RoomManager {
           type: 'session_resumed',
           clientId: existing.id,
           playerToken: existing.token,
+          myVotedSongId: existing.votedSongId,
           recreated: false,
         });
         this.broadcastRoomState(room);
@@ -524,6 +533,14 @@ export class RoomManager {
   setReady(client, ready) {
     const room = this.getRoomOf(client);
     if (!room || (room.state !== 'lobby' && room.state !== 'results')) return;
+    if (ready && !client.votedSongId) {
+      this.send(client, {
+        type: 'error',
+        code: 'SONG_NOT_VOTED',
+        message: 'Pilih lagu terlebih dahulu sebelum klik SIAP (READY).',
+      });
+      return;
+    }
     if (room.state === 'results') {
       room.state = 'lobby';
       room.lastResults = null;
@@ -531,6 +548,61 @@ export class RoomManager {
     client.ready = ready;
     room.updatedAt = Date.now();
     this.broadcastRoomState(room);
+  }
+
+  voteSong(client, rawSongId) {
+    const room = this.getRoomOf(client);
+    if (!room || room.state !== 'lobby') return;
+    const songId = typeof rawSongId === 'string' ? rawSongId.trim().slice(0, 80) : '';
+    if (!songId) return;
+    client.votedSongId = songId;
+    room.updatedAt = Date.now();
+    this.send(client, { type: 'my_vote', songId });
+    this.broadcastRoomState(room);
+  }
+
+  resolveVotedSong(room) {
+    const counts = new Map();
+    let totalVotes = 0;
+    for (const p of room.players.values()) {
+      if (!p.votedSongId) continue;
+      counts.set(p.votedSongId, (counts.get(p.votedSongId) || 0) + 1);
+      totalVotes++;
+    }
+    const pool = Array.from(counts.keys());
+    if (totalVotes === 0) {
+      return {
+        songId: room.settings.songId || 'ayo_senyumlah',
+        reason: 'fallback',
+        topCount: 0,
+        totalVotes: 0,
+        pool: [],
+      };
+    }
+
+    let maxCount = 0;
+    for (const c of counts.values()) {
+      if (c > maxCount) maxCount = c;
+    }
+    const topSongs = [];
+    for (const [sid, c] of counts.entries()) {
+      if (c === maxCount) topSongs.push(sid);
+    }
+
+    if (totalVotes === 1) {
+      return { songId: topSongs[0], reason: 'solo', topCount: 1, totalVotes: 1, pool };
+    }
+    if (maxCount > 1 && topSongs.length === 1) {
+      const reason = pool.length === 1 ? 'unanimous' : 'majority';
+      return { songId: topSongs[0], reason, topCount: maxCount, totalVotes, pool };
+    }
+    if (maxCount > 1 && topSongs.length > 1) {
+      const picked = topSongs[randomInt(topSongs.length)];
+      return { songId: picked, reason: 'tie_breaker', topCount: maxCount, totalVotes, pool };
+    }
+    // Every player picked a different song (maxCount === 1, totalVotes >= 2) -> system chooses randomly
+    const picked = topSongs[randomInt(topSongs.length)];
+    return { songId: picked, reason: 'all_different', topCount: 1, totalVotes, pool };
   }
 
   updateSettings(client, msg) {
@@ -588,16 +660,28 @@ export class RoomManager {
     if (room.state !== 'lobby' && room.state !== 'results') return;
 
     const notReady = [];
+    const notVoted = [];
     const offline = [];
     for (const p of room.players.values()) {
       if (!p.connected) offline.push(p.name);
-      else if (p.id !== room.hostId && !p.ready) notReady.push(p.name);
+      else {
+        if (!p.votedSongId) notVoted.push(p.name);
+        if (p.id !== room.hostId && !p.ready) notReady.push(p.name);
+      }
     }
     if (offline.length > 0) {
       this.send(client, {
         type: 'error',
         code: 'PLAYERS_OFFLINE',
         message: `Menunggu kembali online: ${offline.join(', ')}`,
+      });
+      return;
+    }
+    if (notVoted.length > 0) {
+      this.send(client, {
+        type: 'error',
+        code: 'PLAYERS_NOT_VOTED',
+        message: `Belum memilih lagu: ${notVoted.join(', ')}`,
       });
       return;
     }
@@ -609,6 +693,10 @@ export class RoomManager {
       });
       return;
     }
+
+    const voteResult = this.resolveVotedSong(room);
+    room.settings.songId = voteResult.songId;
+    room.lastVoteResult = voteResult;
 
     this.clearRoomTimers(room);
     room.state = 'loading';
@@ -629,6 +717,7 @@ export class RoomManager {
       matchId: room.matchId,
       songId: room.settings.songId,
       settings: room.settings,
+      voteResult,
     });
 
     room.loadTimer = setTimeout(() => {
@@ -794,9 +883,11 @@ export class RoomManager {
     if (room.state === 'results' && room.hostId === client.id) {
       room.state = 'lobby';
       room.lastResults = null;
+      room.lastVoteResult = null;
       for (const p of room.players.values()) {
         this.resetPlayerMatchState(p, 'lobby');
         p.ready = p.id === room.hostId;
+        p.votedSongId = null;
       }
       this.broadcastRoomState(room);
     }
@@ -885,17 +976,23 @@ export class RoomManager {
 
   broadcastRoomState(room) {
     const players = [];
+    let votedCount = 0;
     for (const p of room.players.values()) {
+      const hasVoted = !!p.votedSongId;
+      if (hasVoted) votedCount++;
+      // Secret ballot: never leak other players' chosen songId in room_state
       players.push({
         id: p.id,
         name: p.name,
         isHost: p.id === room.hostId,
         ready: p.ready,
+        hasVoted,
         loaded: p.loaded,
         connected: p.connected,
         status: p.status,
       });
     }
+
     this.broadcast(room, {
       type: 'room_state',
       serverStatus: this.getPublicServerStatus(),
@@ -907,6 +1004,8 @@ export class RoomManager {
         startAt: room.startAt,
         settings: room.settings,
         players,
+        votedCount,
+        lastVoteResult: room.lastVoteResult,
         lastResults: room.lastResults,
       },
     });

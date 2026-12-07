@@ -777,6 +777,73 @@ body.mp-match-active #mp-live-hud.show {
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
 }
 
+.mp-roulette-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 14px;
+}
+
+.mp-roulette-frame {
+  position: relative;
+  width: 124px;
+  height: 124px;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 3.5px solid rgba(255, 255, 255, 0.55);
+  background: rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  will-change: transform;
+  transition: transform 0.14s ease-out, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.mp-roulette-frame.tick {
+  transform: scale(0.94);
+}
+
+.mp-roulette-frame.locked {
+  border-color: #ffcc33;
+  box-shadow: 0 0 0 4px rgba(255, 204, 51, 0.38), 0 10px 28px rgba(0, 0, 0, 0.55);
+  animation: mpRoulettePop 0.38s cubic-bezier(0.2, 1.55, 0.4, 1);
+}
+
+@keyframes mpRoulettePop {
+  0% { transform: scale(0.84); }
+  55% { transform: scale(1.09); }
+  100% { transform: scale(1); }
+}
+
+.mp-roulette-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mp-roulette-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 46px;
+  color: rgba(255, 255, 255, 0.35);
+  pointer-events: none;
+}
+
+.mp-roulette-name {
+  font-size: 18px;
+  font-weight: 900;
+  color: #fff;
+  line-height: 1.2;
+}
+
+.mp-roulette-artist {
+  font-size: 13px;
+  opacity: 0.8;
+}
+
 .mp-sync-title {
   font-size: 22px;
   font-weight: 900;
@@ -788,6 +855,75 @@ body.mp-match-active #mp-live-hud.show {
   font-size: 15px;
   opacity: 0.9;
   margin-bottom: 12px;
+}
+
+.mp-sync-reason {
+  display: inline-block;
+  margin-bottom: 10px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(255, 204, 51, 0.22);
+  border: 1.5px solid #ffcc33;
+  color: #ffe88a;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.mp-vote-tally {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding-top: 4px;
+}
+
+.mp-vote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(224, 72, 138, 0.12);
+  color: #7a214b;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.mp-vote-chip.leading {
+  background: #ffe9a3;
+  color: #854d0e;
+  box-shadow: inset 0 0 0 1.5px #eab308;
+}
+
+.mp-vote-note {
+  font-size: 11px;
+  opacity: 0.72;
+  font-weight: 600;
+}
+
+.mp-player-vote {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(47, 158, 106, 0.14);
+  color: #166534;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-player-vote.empty {
+  background: rgba(217, 119, 6, 0.14);
+  color: #9a3412;
+}
+
+.mp-footer-hint {
+  font-size: 12px;
+  font-weight: 700;
+  color: #9a3412;
 }
 
 .mp-sync-list {
@@ -1053,12 +1189,44 @@ html.mp-mobile-virtual .mp-sync-box {
   border-radius: 26px;
   border-width: 5px;
 }
+html.mp-mobile-virtual .mp-roulette-frame {
+  width: 210px;
+  height: 210px;
+  border-radius: 26px;
+  border-width: 5px;
+}
+html.mp-mobile-virtual .mp-roulette-name {
+  font-size: 31px;
+}
+html.mp-mobile-virtual .mp-roulette-artist {
+  font-size: 22px;
+}
 html.mp-mobile-virtual .mp-sync-title {
   font-size: 38px;
 }
 html.mp-mobile-virtual .mp-sync-sub {
   font-size: 26px;
   margin-bottom: 20px;
+}
+html.mp-mobile-virtual .mp-sync-reason {
+  font-size: 20px;
+  padding: 7px 18px;
+  margin-bottom: 14px;
+}
+html.mp-mobile-virtual .mp-vote-chip {
+  font-size: 20px;
+  padding: 7px 15px;
+}
+html.mp-mobile-virtual .mp-vote-note {
+  font-size: 18px;
+}
+html.mp-mobile-virtual .mp-player-vote {
+  font-size: 18px;
+  padding: 4px 13px;
+  max-width: 280px;
+}
+html.mp-mobile-virtual .mp-footer-hint {
+  font-size: 20px;
 }
 html.mp-mobile-virtual .mp-sync-list {
   gap: 10px;

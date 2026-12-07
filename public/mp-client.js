@@ -102,6 +102,8 @@
     rttMs: 0,
     pingSamples: [],
     room: null,
+    myVotedSongId: null,
+    rouletteToken: 0,
     chatLog: [],
     modalOpen: false,
     reopenAfterOptions: false,
@@ -196,7 +198,16 @@
         MISS: stats.MISS || 0,
       } : null;
       const jc = typeof judgedCount === 'number' ? judgedCount : 0;
-      const grade = typeof window.gradeFor === 'function' ? window.gradeFor(accFrac, sc) : 'C';
+      const isFairMatch = !!(state.matchActive && state.matchSettings && state.matchSettings.fairMode);
+      let grade = 'C';
+      if (isFairMatch) {
+        if (jc > 0 && accFrac >= 0.95 && (!st || st.MISS === 0)) grade = 'SS';
+        else if (accFrac >= 0.90) grade = 'S';
+        else if (accFrac >= 0.85) grade = 'A';
+        else if (accFrac >= 0.80) grade = 'B';
+      } else if (typeof window.gradeFor === 'function') {
+        grade = window.gradeFor(accFrac, sc);
+      }
       const fc = !!(st && st.MISS === 0 && jc > 0);
       const ap = !!(fc && st && st.BAD === 0 && st.GREAT === 0 && st.GOOD === 0);
       return { score: sc, combo: cb, maxCombo: mcb, acc: accPct, miss: mc, lifePct, mode: curMode, stats: st, grade, fc, ap };
@@ -486,7 +497,7 @@
       if (typeof window.closeOptions === 'function') window.closeOptions();
     } catch {}
     closeModal();
-    showSyncBanner(song);
+    const roulettePromise = showSyncBannerWithRoulette(song, msg.voteResult || null);
 
     if (!song) {
       wsSend({ type: 'match_loaded', matchId: msg.matchId, ok: false });
@@ -494,9 +505,9 @@
     }
 
     try {
-      // Preload chart & audio into browser/game caches before signaling READY
+      // Run chart/audio preloading IN PARALLEL with the lightweight roulette animation
       preloadingMatchAudio = true;
-      const jobs = [];
+      const jobs = [roulettePromise];
       if (typeof window.loadChartFor === 'function') jobs.push(window.loadChartFor(song));
       if (typeof window.loadSongAudio === 'function') jobs.push(window.loadSongAudio(song));
       await Promise.all(jobs);
@@ -793,15 +804,21 @@
       case 'session_resumed':
         state.clientId = msg.clientId;
         if (msg.playerToken) state.playerToken = msg.playerToken;
+        state.myVotedSongId = msg.myVotedSongId || null;
         state.resumingSession = false;
         state.errorMsg = '';
         if (msg.recreated) {
           pushChat({ sys: true, text: 'Room dipulihkan otomatis dengan kode & settingan sebelumnya.' });
         }
         break;
+      case 'my_vote':
+        state.myVotedSongId = msg.songId || null;
+        if (state.modalOpen) renderModal();
+        break;
       case 'session_expired':
         state.resumingSession = false;
         state.room = null;
+        state.myVotedSongId = null;
         clearRoomSession();
         hideSyncBanner();
         updateLaunchBtnState();
@@ -825,6 +842,7 @@
         break;
       case 'kicked':
         state.room = null;
+        state.myVotedSongId = null;
         clearRoomSession();
         state.errorMsg = msg.message || 'Kamu dikeluarkan dari room.';
         if (state.matchActive) exitGameCleanly();
@@ -842,6 +860,12 @@
       case 'room_state':
         if (msg.serverStatus) state.serverStatus = msg.serverStatus;
         state.room = msg.room;
+        {
+          const meInRoom = msg.room && Array.isArray(msg.room.players)
+            ? msg.room.players.find((p) => p.id === state.clientId)
+            : null;
+          if (meInRoom && !meInRoom.hasVoted) state.myVotedSongId = null;
+        }
         state.resumingSession = false;
         state.errorMsg = '';
         saveRoomSession(msg.room);
@@ -1023,22 +1047,114 @@
     liveHudList.appendChild(frag);
   }
 
-  // Sync Loading Barrier Overlay
+  // Sync Loading Barrier Overlay + Lightweight Cover Roulette Animation
   const syncBanner = el('div', { id: 'mp-sync-banner' });
   syncBanner.innerHTML =
     '<div class="mp-sync-box">' +
-      '<div class="mp-sync-title">MENYIAPKAN MATCH…</div>' +
-      '<div class="mp-sync-sub" id="mp-sync-song"></div>' +
+      '<div class="mp-sync-title" id="mp-sync-title">MEMILIH LAGU…</div>' +
+      '<div class="mp-sync-reason" id="mp-sync-reason" style="display:none"></div>' +
+      '<div class="mp-roulette-stage">' +
+        '<div class="mp-roulette-frame" id="mp-roulette-frame">' +
+          '<div class="mp-roulette-fallback">♪</div>' +
+          '<img class="mp-roulette-img" id="mp-roulette-img" alt="" decoding="async">' +
+        '</div>' +
+        '<div class="mp-roulette-name" id="mp-roulette-name"></div>' +
+        '<div class="mp-roulette-artist" id="mp-roulette-artist"></div>' +
+      '</div>' +
       '<div class="mp-sync-list" id="mp-sync-players"></div>' +
       '<button type="button" class="mp-btn red sm" id="mp-sync-cancel">Batal / Keluar</button>' +
     '</div>';
   document.body.appendChild(syncBanner);
   syncBanner.querySelector('#mp-sync-cancel').addEventListener('click', () => forfeitLocalMatch());
 
-  function showSyncBanner(song) {
-    syncBanner.querySelector('#mp-sync-song').textContent = song ? `${song.title} — ${song.artist}` : 'Memuat chart & audio…';
+  const syncTitleEl = syncBanner.querySelector('#mp-sync-title');
+  const syncReasonEl = syncBanner.querySelector('#mp-sync-reason');
+  const rouletteFrameEl = syncBanner.querySelector('#mp-roulette-frame');
+  const rouletteImgEl = syncBanner.querySelector('#mp-roulette-img');
+  const rouletteNameEl = syncBanner.querySelector('#mp-roulette-name');
+  const rouletteArtistEl = syncBanner.querySelector('#mp-roulette-artist');
+
+  function formatVoteReason(vr) {
+    if (!vr || !vr.reason) return '';
+    if (vr.reason === 'unanimous') return `🗳️ PILIHAN BULAT (${vr.totalVotes}/${vr.totalVotes} suara)`;
+    if (vr.reason === 'majority') return `🗳️ MENANG VOTING (${vr.topCount}/${vr.totalVotes} suara)`;
+    if (vr.reason === 'tie_breaker') return `⚖️ VOTING SERI (${vr.topCount} suara) · DIPILIH SISTEM`;
+    if (vr.reason === 'all_different') return '🎲 SEMUA PILIHAN BEDA · DIPILIH SISTEM';
+    if (vr.reason === 'solo') return '♪ LAGU PILIHANMU';
+    return '';
+  }
+
+  function paintRouletteCard(song, locked) {
+    if (!song) return;
+    if (song.cover) {
+      rouletteImgEl.style.display = 'block';
+      if (rouletteImgEl.getAttribute('src') !== song.cover) {
+        rouletteImgEl.setAttribute('src', song.cover);
+      }
+    } else {
+      rouletteImgEl.style.display = 'none';
+    }
+    rouletteNameEl.textContent = song.title || song.id || '';
+    rouletteArtistEl.textContent = song.artist || '';
+    rouletteFrameEl.classList.remove('tick', 'locked');
+    void rouletteFrameEl.offsetWidth;
+    rouletteFrameEl.classList.add(locked ? 'locked' : 'tick');
+  }
+
+  function showSyncBannerWithRoulette(winnerSong, voteResult) {
+    const myTok = ++state.rouletteToken;
+    const poolIds = voteResult && Array.isArray(voteResult.pool) ? voteResult.pool : [];
+    const poolSongs = poolIds.map((id) => findSongById(id)).filter(Boolean);
+    const shouldSpin = poolSongs.length >= 2;
+
     updateSyncBannerPlayers();
     syncBanner.classList.add('show');
+
+    if (!shouldSpin || !winnerSong) {
+      syncTitleEl.textContent = 'LAGU TERPILIH!';
+      const reasonText = formatVoteReason(voteResult);
+      syncReasonEl.textContent = reasonText;
+      syncReasonEl.style.display = reasonText ? 'inline-block' : 'none';
+      paintRouletteCard(winnerSong, true);
+      return new Promise((resolve) => setTimeout(resolve, 650));
+    }
+
+    syncTitleEl.textContent = 'SISTEM MEMILIH LAGU…';
+    syncReasonEl.style.display = 'none';
+
+    // Decelerating tick schedule (~1.6s spin + 0.7s locked reveal = ~2.3s total, runs in parallel with preload)
+    const delays = [75, 85, 95, 110, 125, 145, 175, 210, 255, 310];
+    let idx = Math.floor(Math.random() * poolSongs.length);
+
+    return new Promise((resolve) => {
+      let step = 0;
+      const nextTick = () => {
+        if (myTok !== state.rouletteToken) { resolve(); return; }
+        if (step < delays.length) {
+          // Ensure final pre-lock tick isn't identical to winner so the lock-in visually snaps
+          let candidate = poolSongs[idx % poolSongs.length];
+          if (step === delays.length - 1 && candidate.id === winnerSong.id && poolSongs.length > 1) {
+            idx++;
+            candidate = poolSongs[idx % poolSongs.length];
+          }
+          paintRouletteCard(candidate, false);
+          try { if (typeof UI_SND !== 'undefined' && UI_SND && UI_SND.chip) UI_SND.chip(step % 4); } catch {}
+          idx++;
+          const wait = delays[step++];
+          setTimeout(nextTick, wait);
+          return;
+        }
+        // Lock onto winning song!
+        syncTitleEl.textContent = 'LAGU TERPILIH!';
+        const reasonText = formatVoteReason(voteResult);
+        syncReasonEl.textContent = reasonText;
+        syncReasonEl.style.display = reasonText ? 'inline-block' : 'none';
+        paintRouletteCard(winnerSong, true);
+        try { if (typeof UI_SND !== 'undefined' && UI_SND && UI_SND.ok) UI_SND.ok(); } catch {}
+        setTimeout(() => resolve(), 700);
+      };
+      nextTick();
+    });
   }
 
   function updateSyncBannerPlayers() {
@@ -1052,6 +1168,8 @@
   }
 
   function hideSyncBanner() {
+    state.rouletteToken++;
+    rouletteFrameEl.classList.remove('tick', 'locked');
     syncBanner.classList.remove('show');
   }
 
@@ -1429,7 +1547,8 @@
     const room = state.room;
     const isHost = room.hostId === state.clientId;
     const me = room.players.find((p) => p.id === state.clientId);
-    const song = findSongById(room.settings.songId);
+    const myVotedId = (me && me.hasVoted && state.myVotedSongId) ? state.myVotedSongId : null;
+    const mySong = myVotedId ? findSongById(myVotedId) : null;
 
     modalTitle.textContent = `LOBBY · ${room.code}`;
 
@@ -1453,31 +1572,44 @@
     codeBox.appendChild(shareRow);
     modalBody.appendChild(codeBox);
 
-    // Song & Match Rules Panel
+    // Per-Player Song Voting & Match Rules Panel
     const songPanel = el('div', { className: 'mp-panel' });
-    songPanel.appendChild(el('div', { className: 'mp-label' }, 'Lagu & Aturan Match'));
+    songPanel.appendChild(el('div', { className: 'mp-label' }, 'Voting Lagu Kamu (Wajib Pilih Sebelum Mulai)'));
 
     const preview = el('div', { className: 'mp-song-preview' });
-    if (song && song.cover) {
-      preview.appendChild(el('img', { className: 'mp-song-cover', src: song.cover, alt: '' }));
+    if (mySong && mySong.cover) {
+      preview.appendChild(el('img', { className: 'mp-song-cover', src: mySong.cover, alt: '' }));
     }
     const meta = el('div', { className: 'mp-song-meta' });
-    meta.appendChild(el('div', { className: 'mp-song-title' }, song ? song.title : room.settings.songId));
-    meta.appendChild(el('div', { className: 'mp-song-artist' }, song ? song.artist : ''));
+    meta.appendChild(el('div', { className: 'mp-song-title' }, mySong ? mySong.title : 'Belum memilih lagu'));
+    meta.appendChild(el('div', { className: 'mp-song-artist' }, mySong ? mySong.artist : 'Klik Pilih Lagu atau Acak di samping'));
     preview.appendChild(meta);
 
-    if (isHost) {
-      const pickBtn = el('button', { className: 'mp-btn blue sm', type: 'button' }, state.songPickerOpen ? 'Tutup List' : 'Ganti Lagu');
-      pickBtn.addEventListener('click', () => {
-        state.songPickerOpen = !state.songPickerOpen;
-        renderModal();
-      });
-      preview.appendChild(pickBtn);
-    }
+    const voteActions = el('div', { className: 'mp-row' });
+    const pickBtn = el('button', { className: 'mp-btn ' + (mySong ? 'blue' : 'primary') + ' sm', type: 'button' }, state.songPickerOpen ? 'Tutup List' : (mySong ? 'Ganti Lagu' : 'Pilih Lagu'));
+    pickBtn.addEventListener('click', () => {
+      unlockAudioFromGesture();
+      state.songPickerOpen = !state.songPickerOpen;
+      renderModal();
+    });
+    const randBtn = el('button', { className: 'mp-btn gray sm', type: 'button', title: 'Pilih lagu acak' }, '🎲 Acak');
+    randBtn.addEventListener('click', () => {
+      unlockAudioFromGesture();
+      const all = getSongs();
+      if (!all.length) return;
+      const pick = all[Math.floor(Math.random() * all.length)];
+      if (pick && pick.id) {
+        state.songPickerOpen = false;
+        wsSend({ type: 'vote_song', songId: pick.id });
+      }
+    });
+    voteActions.appendChild(pickBtn);
+    voteActions.appendChild(randBtn);
+    preview.appendChild(voteActions);
     songPanel.appendChild(preview);
 
-    // Song Picker (Host only)
-    if (isHost && state.songPickerOpen) {
+    // Song Picker (Available to ALL players for voting)
+    if (state.songPickerOpen) {
       const picker = el('div', { className: 'mp-song-picker open' });
       const searchIn = el('input', {
         className: 'mp-input',
@@ -1493,12 +1625,12 @@
         getSongs()
           .filter((s) => !q || (s.title + ' ' + s.artist).toLowerCase().includes(q))
           .forEach((s) => {
-            const item = el('div', { className: 'mp-song-item' + (s.id === room.settings.songId ? ' selected' : '') });
+            const item = el('div', { className: 'mp-song-item' + (s.id === myVotedId ? ' selected' : '') });
             item.appendChild(el('span', null, s.title));
             item.appendChild(el('span', { style: 'font-size:11px;opacity:.65;' }, s.artist));
             item.addEventListener('click', () => {
               state.songPickerOpen = false;
-              wsSend({ type: 'update_settings', songId: s.id });
+              wsSend({ type: 'vote_song', songId: s.id });
             });
             listEl.appendChild(item);
           });
@@ -1513,7 +1645,20 @@
       songPanel.appendChild(picker);
     }
 
-    // Rule Toggles
+    // Secret Ballot Progress (never reveals other players' song choices)
+    const votedCount = typeof room.votedCount === 'number'
+      ? room.votedCount
+      : room.players.filter((p) => p.hasVoted).length;
+    const tallyBox = el('div', { className: 'mp-vote-tally' });
+    tallyBox.appendChild(el(
+      'span',
+      { className: 'mp-vote-chip' + (votedCount === room.players.length && room.players.length > 0 ? ' leading' : '') },
+      `🗳️ ${votedCount}/${room.players.length} pemain sudah memilih lagu`
+    ));
+    songPanel.appendChild(tallyBox);
+    songPanel.appendChild(el('div', { className: 'mp-vote-note' }, 'Pilihan pemain lain dirahasiakan sampai match dimulai. Suara terbanyak menang; jika semua beda/seri, sistem memilihkan acak.'));
+
+    // Rule Toggles (Host controlled)
     const rulesRow = el('div', { className: 'mp-row' });
     const fairLbl = el('label', { className: 'mp-toggle' });
     const fairChk = el('input', { type: 'checkbox' });
@@ -1561,6 +1706,19 @@
       const leftSide = el('div', { className: 'mp-row' });
       leftSide.appendChild(el('span', null, p.name + (p.id === state.clientId ? ' (Kamu)' : '')));
       if (p.isHost) leftSide.appendChild(el('span', { className: 'mp-badge host' }, 'HOST'));
+      if (p.id === state.clientId) {
+        leftSide.appendChild(el(
+          'span',
+          { className: 'mp-player-vote' + (mySong ? '' : ' empty') },
+          mySong ? `♪ ${mySong.title}` : 'Belum pilih lagu'
+        ));
+      } else {
+        leftSide.appendChild(el(
+          'span',
+          { className: 'mp-player-vote' + (p.hasVoted ? '' : ' empty') },
+          p.hasVoted ? 'Sudah pilih lagu ✓' : 'Belum pilih lagu'
+        ));
+      }
       row.appendChild(leftSide);
 
       const rightSide = el('div', { className: 'mp-row' });
@@ -1607,6 +1765,7 @@
       clearRoomSession();
       wsSend({ type: 'leave_room' });
       state.room = null;
+      state.myVotedSongId = null;
       updateLaunchBtnState();
       renderModal();
     });
@@ -1614,16 +1773,31 @@
 
     const rightBtns = el('div', { className: 'mp-row' });
     if (isHost) {
-      const allOthersReady = room.players.every((p) => p.connected !== false && (p.isHost || p.ready));
+      const everyoneOnline = room.players.every((p) => p.connected !== false);
+      const everyoneVoted = room.players.every((p) => !!p.hasVoted);
+      const allOthersReady = room.players.every((p) => p.isHost || p.ready);
+      const canStart = everyoneOnline && everyoneVoted && allOthersReady;
+      if (!canStart) {
+        const hint = !everyoneOnline
+          ? 'Ada pemain offline…'
+          : !everyoneVoted
+            ? 'Semua pemain wajib pilih lagu'
+            : 'Menunggu pemain READY…';
+        rightBtns.appendChild(el('span', { className: 'mp-footer-hint' }, hint));
+      }
       const startBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'MULAI MATCH');
-      startBtn.disabled = !allOthersReady;
+      startBtn.disabled = !canStart;
       startBtn.addEventListener('click', () => {
         unlockAudioFromGesture();
         wsSend({ type: 'start_match' });
       });
       rightBtns.appendChild(startBtn);
     } else if (me) {
+      if (!me.hasVoted && !me.ready) {
+        rightBtns.appendChild(el('span', { className: 'mp-footer-hint' }, 'Pilih lagu dulu untuk READY'));
+      }
       const readyBtn = el('button', { className: 'mp-btn ' + (me.ready ? 'gray' : 'green'), type: 'button' }, me.ready ? 'BATAL READY' : 'SIAP (READY)');
+      readyBtn.disabled = !me.ready && !me.hasVoted;
       readyBtn.addEventListener('click', () => {
         unlockAudioFromGesture();
         wsSend({ type: 'set_ready', ready: !me.ready });
