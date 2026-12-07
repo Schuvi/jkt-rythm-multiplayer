@@ -1,0 +1,1467 @@
+(() => {
+  'use strict';
+
+  if (window.__MP_INITIALIZED) return;
+  window.__MP_INITIALIZED = true;
+
+  const LS_MP_NAME = 'jeketi.mp.name';
+  const MAX_CHAT = 40;
+  const TELEMETRY_MS = 250;
+
+  // =========================================================================
+  // 1. State & Clock Synchronization (NTP-lite)
+  // =========================================================================
+  const state = {
+    ws: null,
+    wsConnected: false,
+    clientId: null,
+    serverOffsetMs: 0, // serverNow ≈ Date.now() + serverOffsetMs
+    rttMs: 0,
+    pingSamples: [],
+    room: null,
+    chatLog: [],
+    modalOpen: false,
+    reopenAfterOptions: false,
+    songPickerOpen: false,
+    songSearch: '',
+    errorMsg: '',
+    // Active match runtime
+    matchActive: false,
+    matchId: null,
+    matchSettings: null,
+    matchFinishedLocal: false,
+    pendingStartAt: null,
+    telemetryTimer: null,
+    lastSentKey: '',
+    liveRows: [],
+    hudElMap: new Map(),
+    pendingInviteCode: '',
+  };
+
+  function getServerNow() {
+    return Date.now() + state.serverOffsetMs;
+  }
+
+  function recordClockSample(t0, serverTime) {
+    const t1 = Date.now();
+    const rtt = Math.max(0, t1 - t0);
+    const offset = serverTime + rtt / 2 - t1;
+    state.pingSamples.push({ rtt, offset });
+    if (state.pingSamples.length > 5) state.pingSamples.shift();
+    // Pick median/lowest-RTT sample to reject jitter spikes
+    const sorted = state.pingSamples.slice().sort((a, b) => a.rtt - b.rtt);
+    const best = sorted[0];
+    state.rttMs = Math.round(best.rtt);
+    state.serverOffsetMs = best.offset;
+  }
+
+  // Expose minimal API for updater.js guard & diagnostics
+  window.__MP = {
+    inRoom: () => !!state.room,
+    inMatch: () => !!state.matchActive,
+    getState: () => ({
+      connected: state.wsConnected,
+      clientId: state.clientId,
+      roomCode: state.room ? state.room.code : null,
+      matchActive: state.matchActive,
+      rttMs: state.rttMs,
+    }),
+  };
+
+  // =========================================================================
+  // 2. Safe Bridge to game.js Globals (Non-Intrusive)
+  // =========================================================================
+  function getSongs() {
+    return Array.isArray(window.SONGS) ? window.SONGS : [];
+  }
+
+  function findSongById(id) {
+    return getSongs().find((s) => s && s.id === id) || getSongs()[0] || null;
+  }
+
+  function unlockAudioFromGesture() {
+    // Critical for iOS Safari & Chrome Mobile autoplay policy
+    try {
+      if (typeof window.unlockMusic === 'function') window.unlockMusic();
+    } catch {}
+    try {
+      if (typeof window.ensureAudio === 'function') window.ensureAudio();
+    } catch {}
+    try {
+      if (typeof audioCtx !== 'undefined' && audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+    } catch {}
+  }
+
+  function readGameSnapshot() {
+    try {
+      const sc = typeof score === 'number' ? score : 0;
+      const cb = typeof combo === 'number' ? combo : 0;
+      const mcb = typeof maxCombo === 'number' ? maxCombo : cb;
+      const mc = typeof missCount === 'number' ? missCount : 0;
+      const ml = typeof missLimit === 'number' && missLimit > 0 ? missLimit : 20;
+      const accFrac = typeof window.calcAccuracy === 'function' ? window.calcAccuracy() : 1;
+      const accPct = Math.round(accFrac * 1000) / 10;
+      const curMode = typeof mode === 'string' ? mode : 'idle';
+      const lifePct = Math.max(0, Math.min(100, Math.round(((ml - mc) / ml) * 100)));
+      const st = typeof stats === 'object' && stats ? {
+        PERFECT: stats.PERFECT || 0,
+        GREAT: stats.GREAT || 0,
+        GOOD: stats.GOOD || 0,
+        BAD: stats.BAD || 0,
+        MISS: stats.MISS || 0,
+      } : null;
+      const jc = typeof judgedCount === 'number' ? judgedCount : 0;
+      const grade = typeof window.gradeFor === 'function' ? window.gradeFor(accFrac, sc) : 'C';
+      const fc = !!(st && st.MISS === 0 && jc > 0);
+      const ap = !!(fc && st && st.BAD === 0 && st.GREAT === 0 && st.GOOD === 0);
+      return { score: sc, combo: cb, maxCombo: mcb, acc: accPct, miss: mc, lifePct, mode: curMode, stats: st, grade, fc, ap };
+    } catch {
+      return { score: 0, combo: 0, maxCombo: 0, acc: 100, miss: 0, lifePct: 100, mode: 'idle', stats: null, grade: 'C', fc: false, ap: false };
+    }
+  }
+
+  // Install one-time reversible hooks on game.js global functions
+  const orig = {
+    pauseGame: window.pauseGame,
+    triggerGameOver: window.triggerGameOver,
+    showResults: window.showResults,
+    runIntro: window.runIntro,
+    runStartCountdown: window.runStartCountdown,
+    shopBeginRun: window.Shop && window.Shop.beginRun ? window.Shop.beginRun.bind(window.Shop) : null,
+    shopGetRun: window.Shop && window.Shop.getRun ? window.Shop.getRun.bind(window.Shop) : null,
+    treasureRoll: window.Treasure && window.Treasure.roll ? window.Treasure.roll.bind(window.Treasure) : null,
+    lbOnResults: window.Leaderboard && window.Leaderboard.onResults ? window.Leaderboard.onResults.bind(window.Leaderboard) : null,
+  };
+
+  const FAIR_RUN_OBJ = { mult: 1, bonus: 0, center: null, breakdown: { total: 0 }, cards: [] };
+
+  // Fair Mode (No Cards): override Shop.beginRun & Shop.getRun ONLY during MP match with fairMode
+  if (window.Shop && orig.shopBeginRun) {
+    window.Shop.beginRun = function (song) {
+      if (state.matchActive && state.matchSettings && state.matchSettings.fairMode) {
+        return FAIR_RUN_OBJ;
+      }
+      return orig.shopBeginRun(song);
+    };
+    if (orig.shopGetRun) {
+      window.Shop.getRun = function () {
+        if (state.matchActive && state.matchSettings && state.matchSettings.fairMode) {
+          return FAIR_RUN_OBJ;
+        }
+        return orig.shopGetRun();
+      };
+    }
+  }
+
+  // Suppress random Treasure chest animation during MP matches so everyone finishes cleanly together
+  if (window.Treasure && orig.treasureRoll) {
+    window.Treasure.roll = function (song) {
+      if (state.matchActive) return false;
+      return orig.treasureRoll(song);
+    };
+  }
+
+  // Protect official @bnuratmaja Supabase leaderboard from multiplayer runs
+  if (window.Leaderboard && orig.lbOnResults) {
+    window.Leaderboard.onResults = function (song, sc, acc) {
+      if (state.matchActive) {
+        const btn = document.getElementById('lb-submit');
+        if (btn) btn.classList.remove('on');
+        return;
+      }
+      return orig.lbOnResults(song, sc, acc);
+    };
+  }
+
+  // Pause prevention during synchronized MP matches (non-pausing forfeit confirmation instead)
+  if (typeof orig.pauseGame === 'function') {
+    window.pauseGame = function () {
+      if (state.matchActive) {
+        // Ignore visibilitychange/accidental pause; audio keeps running in sync
+        return;
+      }
+      return orig.pauseGame.apply(this, arguments);
+    };
+  }
+
+  // No-Fail & Failed-Spectator handling
+  if (typeof orig.triggerGameOver === 'function') {
+    window.triggerGameOver = function () {
+      if (!state.matchActive) {
+        return orig.triggerGameOver.apply(this, arguments);
+      }
+      if (state.matchSettings && state.matchSettings.noFail) {
+        // Keep playing! Update telemetry so others can see misses, but never stop audio.
+        return;
+      }
+      // Hard-fail mode: end local play cleanly, report failed result, open waiting/podium overlay
+      finishLocalMatch(true);
+    };
+  }
+
+  // Intercept end-of-song results during MP match so singleplayer localStorage bests & official leaderboard stay untouched
+  if (typeof orig.showResults === 'function') {
+    window.showResults = function () {
+      if (!state.matchActive) {
+        return orig.showResults.apply(this, arguments);
+      }
+      finishLocalMatch(false);
+    };
+  }
+
+  function installSyncedStartHooks(startAt) {
+    window.runIntro = function (token, done) {
+      if (!state.matchActive) {
+        return orig.runIntro.apply(this, arguments);
+      }
+      // Fast, clean intro fade so players enter the synced countdown well before startAt
+      const alive = () => {
+        try { return token === playToken && mode === 'starting'; } catch { return false; }
+      };
+      try {
+        introT0 = performance.now();
+        if (playfieldEl && playfieldEl.animate) {
+          playfieldEl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 350, easing: 'ease-out' });
+        }
+        document.body.classList.add('intro-hud-in');
+        document.body.classList.remove('intro-hud');
+        setTimeout(() => document.body.classList.remove('intro-hud-in'), 500);
+      } catch {}
+
+      const t0 = performance.now();
+      const checkReady = () => {
+        if (!alive()) return;
+        const waited = performance.now() - t0;
+        const rem = startAt - getServerNow();
+        let audioReady = true;
+        try { audioReady = music.readyState >= 2; } catch { audioReady = true; }
+        // Proceed as soon as audio is buffered (min 300ms for smooth fade) or when approaching 3.1s before startAt
+        if ((audioReady && waited >= 300) || rem <= 3150 || waited >= 2500) {
+          try { introLoadingEl.style.display = 'none'; } catch {}
+          done();
+          return;
+        }
+        setTimeout(checkReady, 50);
+      };
+      setTimeout(checkReady, 60);
+    };
+
+    window.runStartCountdown = function (token, done) {
+      if (!state.matchActive) {
+        return orig.runStartCountdown.apply(this, arguments);
+      }
+      const alive = () => {
+        try { return token === playToken && mode === 'starting'; } catch { return false; }
+      };
+
+      let lastShown = 0;
+      let warmedHud = false;
+      let warmedFx = false;
+
+      const tick = () => {
+        if (!alive()) {
+          restoreStartHooks();
+          return;
+        }
+        const rem = startAt - getServerNow();
+        if (rem <= 0) {
+          try { countdownEl.classList.remove('show'); } catch {}
+          restoreStartHooks();
+          done();
+          return;
+        }
+
+        const n = Math.min(3, Math.ceil(rem / 1000));
+        if (n !== lastShown && rem <= 3100) {
+          lastShown = n;
+          if (!warmedHud && n === 3) {
+            warmedHud = true;
+            try { if (typeof prewarmHud === 'function') prewarmHud(); } catch {}
+            setTimeout(() => { if (alive()) { try { if (typeof warmAudio === 'function') warmAudio(); } catch {} } }, 250);
+          }
+          if (n === 2) {
+            try { if (typeof autoPickQuality === 'function') autoPickQuality(); } catch {}
+          }
+          if (!warmedFx && n === 1) {
+            warmedFx = true;
+            try { if (typeof warmFx === 'function') warmFx(); } catch {}
+          }
+          try {
+            countdownEl.classList.add('show');
+            countdownEl.textContent = String(n);
+            countdownEl.animate([
+              { transform: 'scale(1.6)', opacity: 0 },
+              { transform: 'scale(1)', opacity: 1, offset: 0.25 },
+              { transform: 'scale(0.9)', opacity: 0.85 },
+            ], { duration: 920, easing: 'ease-out' });
+            if (typeof playCountdownBeep === 'function') playCountdownBeep(n);
+          } catch {}
+        }
+
+        // Precision final scheduling without busy-spinning
+        const delay = rem > 120 ? Math.min(80, rem - 50) : Math.max(4, rem);
+        setTimeout(tick, delay);
+      };
+      tick();
+    };
+  }
+
+  function restoreStartHooks() {
+    if (orig.runIntro) window.runIntro = orig.runIntro;
+    if (orig.runStartCountdown) window.runStartCountdown = orig.runStartCountdown;
+  }
+
+  // =========================================================================
+  // 3. Match Lifecycle (Prepare -> Sync Start -> Telemetry -> Finish)
+  // =========================================================================
+  async function handleMatchPrepare(msg) {
+    const song = findSongById(msg.songId);
+    state.matchId = msg.matchId;
+    state.matchSettings = msg.settings || { fairMode: true, noFail: true };
+    state.matchFinishedLocal = false;
+    state.liveRows = [];
+    state.reopenAfterOptions = false;
+    try {
+      if (typeof window.closeOptions === 'function') window.closeOptions();
+    } catch {}
+    closeModal();
+    showSyncBanner(song);
+
+    if (!song) {
+      wsSend({ type: 'match_loaded', matchId: msg.matchId, ok: false });
+      return;
+    }
+
+    try {
+      // Preload chart & audio into game.js's own caches before signaling READY
+      const jobs = [];
+      if (typeof window.loadChartFor === 'function') jobs.push(window.loadChartFor(song));
+      if (typeof window.loadSongAudio === 'function') jobs.push(window.loadSongAudio(song));
+      await Promise.all(jobs);
+      wsSend({ type: 'match_loaded', matchId: msg.matchId, ok: true });
+    } catch (err) {
+      console.warn('[MP] preload failed:', err);
+      wsSend({ type: 'match_loaded', matchId: msg.matchId, ok: false });
+    }
+  }
+
+  function handleMatchStart(msg) {
+    if (state.matchId && msg.matchId !== state.matchId) return;
+    const song = findSongById(msg.songId);
+    hideSyncBanner();
+    if (!song) return;
+
+    state.matchId = msg.matchId;
+    state.matchSettings = msg.settings || state.matchSettings || { fairMode: true, noFail: true };
+    state.matchActive = true;
+    state.matchFinishedLocal = false;
+    state.lastSentKey = '';
+    document.body.classList.add('mp-match-active');
+    updateLaunchBtnVisibility();
+    showLiveHud();
+
+    // Ensure fullscreen/landscape on touch devices just like proceedSong()
+    try {
+      if (window.matchMedia && matchMedia('(pointer: coarse)').matches) {
+        if (typeof window.tryFullscreen === 'function') window.tryFullscreen();
+        if (typeof window.tryLandscapeLock === 'function') window.tryLandscapeLock();
+      }
+    } catch {}
+
+    installSyncedStartHooks(msg.startAt);
+    startTelemetryLoop();
+
+    try {
+      if (typeof window.startSong === 'function') {
+        window.startSong(song);
+      }
+    } catch (err) {
+      console.error('[MP] startSong failed:', err);
+      forfeitLocalMatch();
+    }
+  }
+
+  function startTelemetryLoop() {
+    stopTelemetryLoop();
+    state.telemetryTimer = setInterval(() => {
+      if (!state.matchActive || state.matchFinishedLocal) return;
+      const snap = readGameSnapshot();
+      if (snap.mode !== 'playing') return;
+      const key = `${snap.score}|${snap.combo}|${snap.miss}|${snap.acc}`;
+      if (key === state.lastSentKey) return;
+      state.lastSentKey = key;
+      wsSend({
+        type: 'telemetry',
+        matchId: state.matchId,
+        score: snap.score,
+        combo: snap.combo,
+        maxCombo: snap.maxCombo,
+        acc: snap.acc,
+        miss: snap.miss,
+        lifePct: snap.lifePct,
+      });
+    }, TELEMETRY_MS);
+  }
+
+  function stopTelemetryLoop() {
+    if (state.telemetryTimer) {
+      clearInterval(state.telemetryTimer);
+      state.telemetryTimer = null;
+    }
+  }
+
+  function finishLocalMatch(failed) {
+    if (state.matchFinishedLocal) return;
+    state.matchFinishedLocal = true;
+    stopTelemetryLoop();
+    restoreStartHooks();
+    hideForfeitConfirm();
+
+    const snap = readGameSnapshot();
+    wsSend({
+      type: 'match_finish',
+      matchId: state.matchId,
+      score: snap.score,
+      combo: snap.combo,
+      maxCombo: snap.maxCombo,
+      acc: snap.acc,
+      miss: snap.miss,
+      grade: snap.grade,
+      fc: snap.fc,
+      ap: snap.ap,
+      stats: snap.stats,
+      failed: !!failed,
+    });
+
+    exitGameCleanly();
+    openModal();
+    renderModal();
+  }
+
+  function forfeitLocalMatch() {
+    if (!state.matchActive && !(state.room && state.room.state === 'loading')) return;
+    state.matchFinishedLocal = true;
+    stopTelemetryLoop();
+    restoreStartHooks();
+    hideForfeitConfirm();
+    hideSyncBanner();
+
+    wsSend({
+      type: 'match_forfeit',
+      matchId: state.matchId,
+    });
+
+    exitGameCleanly();
+    openModal();
+    renderModal();
+  }
+
+  function exitGameCleanly() {
+    state.matchActive = false;
+    document.body.classList.remove('mp-match-active');
+    hideLiveHud();
+    try {
+      if (typeof window.backToSongSelect === 'function') {
+        window.backToSongSelect();
+      }
+    } catch {}
+    updateLaunchBtnVisibility();
+  }
+
+  // =========================================================================
+  // 4. WebSocket Transport
+  // =========================================================================
+  function wsUrl() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${location.host}/__mp/ws`;
+  }
+
+  function connectWs(onOpen) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      if (onOpen) onOpen();
+      return;
+    }
+    if (state.ws && state.ws.readyState === WebSocket.CONNECTING) {
+      if (onOpen) state.ws.addEventListener('open', onOpen, { once: true });
+      return;
+    }
+
+    const ws = new WebSocket(wsUrl());
+    state.ws = ws;
+
+    ws.addEventListener('open', () => {
+      state.wsConnected = true;
+      state.errorMsg = '';
+      // Take 3 quick clock samples on connect for accurate synced countdown
+      runClockCalibration();
+      renderModal();
+      if (onOpen) onOpen();
+    });
+
+    ws.addEventListener('message', (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      handleServerMessage(msg);
+    });
+
+    ws.addEventListener('close', () => {
+      state.wsConnected = false;
+      if (state.matchActive) {
+        // Never abort active gameplay mid-song on momentary network drop; just update badge
+        renderLiveHud();
+      }
+      state.room = null;
+      hideSyncBanner();
+      updateLaunchBtnState();
+      if (state.modalOpen) {
+        state.errorMsg = 'Koneksi ke server multiplayer terputus.';
+        renderModal();
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      state.errorMsg = 'Gagal terhubung ke server multiplayer.';
+      if (state.modalOpen) renderModal();
+    });
+  }
+
+  function wsSend(payload) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      state.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function runClockCalibration() {
+    state.pingSamples = [];
+    [0, 180, 380].forEach((delay) => {
+      setTimeout(() => {
+        wsSend({ type: 'ping', t0: Date.now() });
+      }, delay);
+    });
+  }
+
+  // Periodic light clock resync while in lobby (never heavy during gameplay)
+  setInterval(() => {
+    if (state.wsConnected && !state.matchActive) {
+      wsSend({ type: 'ping', t0: Date.now() });
+    }
+  }, 20_000);
+
+  function handleServerMessage(msg) {
+    switch (msg.type) {
+      case 'welcome':
+        state.clientId = msg.clientId;
+        break;
+      case 'pong':
+        recordClockSample(msg.t0, msg.serverTime);
+        if (state.modalOpen) updatePingBadge();
+        break;
+      case 'error':
+        state.errorMsg = msg.message || 'Terjadi kesalahan.';
+        renderModal();
+        break;
+      case 'kicked':
+        state.room = null;
+        state.errorMsg = msg.message || 'Kamu dikeluarkan dari room.';
+        if (state.matchActive) exitGameCleanly();
+        hideSyncBanner();
+        updateLaunchBtnState();
+        openModal();
+        renderModal();
+        break;
+      case 'system_notice':
+        pushChat({ sys: true, text: msg.text });
+        break;
+      case 'chat':
+        pushChat({ sys: false, fromName: msg.fromName, text: msg.text });
+        break;
+      case 'room_state':
+        state.room = msg.room;
+        state.errorMsg = '';
+        updateLaunchBtnState();
+        if (state.room && state.room.state === 'loading') {
+          updateSyncBannerPlayers();
+        }
+        if (state.modalOpen) renderModal();
+        break;
+      case 'match_prepare':
+        handleMatchPrepare(msg);
+        break;
+      case 'match_start':
+        handleMatchStart(msg);
+        break;
+      case 'scoreboard':
+        state.liveRows = Array.isArray(msg.rows) ? msg.rows : [];
+        if (state.matchActive) renderLiveHud();
+        else if (state.modalOpen) renderModal();
+        break;
+      case 'match_complete':
+        if (state.room) {
+          state.room.state = 'results';
+          state.room.lastResults = msg;
+        }
+        if (state.matchActive) {
+          exitGameCleanly();
+        }
+        openModal();
+        renderModal();
+        break;
+      default:
+        break;
+    }
+  }
+
+  function pushChat(entry) {
+    state.chatLog.push(entry);
+    if (state.chatLog.length > MAX_CHAT) state.chatLog.shift();
+    const logEl = document.getElementById('mp-chat-log');
+    if (logEl) {
+      renderChatInto(logEl);
+    }
+  }
+
+  // =========================================================================
+  // 5. DOM UI Construction (Floating Button, Live HUD, Forfeit, Sync, Modal)
+  // =========================================================================
+  function el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const k in attrs) {
+        if (k === 'className') node.className = attrs[k];
+        else if (k === 'id') node.id = attrs[k];
+        else node.setAttribute(k, attrs[k]);
+      }
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // Floating Multiplayer Button
+  const launchBtn = el('button', { id: 'mp-launch-btn', type: 'button', 'aria-label': 'Multiplayer' });
+  launchBtn.appendChild(el('span', { id: 'mp-launch-dot' }));
+  const launchLabel = el('span', { id: 'mp-launch-text' }, 'MULTIPLAYER');
+  launchBtn.appendChild(launchLabel);
+  document.body.appendChild(launchBtn);
+
+  launchBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    unlockAudioFromGesture();
+    openModal();
+    connectWs();
+    renderModal();
+  });
+
+  // Safe Forfeit Button + Non-Pausing Confirm
+  const forfeitBtn = el('button', { id: 'mp-forfeit-btn', type: 'button' }, '✕ EXIT MATCH');
+  document.body.appendChild(forfeitBtn);
+
+  const forfeitConfirm = el('div', { id: 'mp-forfeit-confirm' });
+  forfeitConfirm.innerHTML =
+    '<div>Keluar dari match? (Lagu tetap berjalan)</div>' +
+    '<div class="mp-fc-btns">' +
+      '<button type="button" class="mp-fc-yes">Forfeit</button>' +
+      '<button type="button" class="mp-fc-no">Lanjut</button>' +
+    '</div>';
+  document.body.appendChild(forfeitConfirm);
+
+  forfeitBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    forfeitConfirm.classList.toggle('show');
+  });
+  forfeitConfirm.querySelector('.mp-fc-no').addEventListener('click', (e) => {
+    e.stopPropagation();
+    hideForfeitConfirm();
+  });
+  forfeitConfirm.querySelector('.mp-fc-yes').addEventListener('click', (e) => {
+    e.stopPropagation();
+    forfeitLocalMatch();
+  });
+
+  function hideForfeitConfirm() {
+    forfeitConfirm.classList.remove('show');
+  }
+
+  // Live Scoreboard HUD (strictly pointer-events: none)
+  const liveHud = el('div', { id: 'mp-live-hud' });
+  const liveHudHeader = el('div', { className: 'mp-hud-header' });
+  const liveHudList = el('div', { style: 'display:flex;flex-direction:column;gap:4px;' });
+  liveHud.appendChild(liveHudHeader);
+  liveHud.appendChild(liveHudList);
+  document.body.appendChild(liveHud);
+
+  function showLiveHud() {
+    const fair = state.matchSettings && state.matchSettings.fairMode ? 'FAIR' : 'CARDS';
+    const nf = state.matchSettings && state.matchSettings.noFail ? 'NO-FAIL' : 'STD';
+    liveHudHeader.textContent = `LIVE · ${fair} · ${nf}`;
+    liveHud.classList.add('show');
+    renderLiveHud();
+  }
+
+  function hideLiveHud() {
+    liveHud.classList.remove('show');
+    liveHudList.textContent = '';
+    state.hudElMap.clear();
+  }
+
+  function renderLiveHud() {
+    if (!state.matchActive) return;
+    const rows = state.liveRows;
+    const compact = window.innerHeight <= 520 || window.innerWidth <= 720;
+    let displayRows = rows;
+    if (compact && rows.length > 4) {
+      const top = rows.slice(0, 3);
+      const me = rows.find((r) => r.id === state.clientId);
+      if (me && !top.some((r) => r.id === me.id)) top.push(me);
+      displayRows = top;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < displayRows.length; i++) {
+      const r = displayRows[i];
+      const isMe = r.id === state.clientId;
+      const cls = 'mp-hud-row' + (isMe ? ' me' : '') + (r.status === 'failed' ? ' failed' : '') + (r.status === 'forfeited' ? ' forfeited' : '');
+      const rowEl = el('div', { className: cls });
+      rowEl.appendChild(el('div', { className: 'mp-hud-rank' }, '#' + (r.rank || i + 1)));
+      rowEl.appendChild(el('div', { className: 'mp-hud-name' }, r.name));
+      const scBox = el('div', { className: 'mp-hud-score' });
+      scBox.appendChild(document.createTextNode(Number(r.score || 0).toLocaleString('en-US')));
+      const subText = r.status === 'forfeited'
+        ? 'OUT'
+        : r.status === 'failed'
+          ? 'FAIL'
+          : `${r.combo || 0}x · ${Number(r.acc || 0).toFixed(0)}%`;
+      scBox.appendChild(el('span', { className: 'mp-hud-sub' }, subText));
+      rowEl.appendChild(scBox);
+      frag.appendChild(rowEl);
+    }
+    liveHudList.textContent = '';
+    liveHudList.appendChild(frag);
+  }
+
+  // Sync Loading Barrier Overlay
+  const syncBanner = el('div', { id: 'mp-sync-banner' });
+  syncBanner.innerHTML =
+    '<div class="mp-sync-box">' +
+      '<div class="mp-sync-title">MENYIAPKAN MATCH…</div>' +
+      '<div class="mp-sync-sub" id="mp-sync-song"></div>' +
+      '<div class="mp-sync-list" id="mp-sync-players"></div>' +
+      '<button type="button" class="mp-btn red sm" id="mp-sync-cancel">Batal / Keluar</button>' +
+    '</div>';
+  document.body.appendChild(syncBanner);
+  syncBanner.querySelector('#mp-sync-cancel').addEventListener('click', () => forfeitLocalMatch());
+
+  function showSyncBanner(song) {
+    syncBanner.querySelector('#mp-sync-song').textContent = song ? `${song.title} — ${song.artist}` : 'Memuat chart & audio…';
+    updateSyncBannerPlayers();
+    syncBanner.classList.add('show');
+  }
+
+  function updateSyncBannerPlayers() {
+    const list = syncBanner.querySelector('#mp-sync-players');
+    if (!list || !state.room) return;
+    list.textContent = '';
+    state.room.players.forEach((p) => {
+      const badge = el('span', { className: 'mp-pill ' + (p.loaded ? 'ok' : 'warn') }, `${p.name}: ${p.loaded ? 'SIAP ✓' : 'Loading…'}`);
+      list.appendChild(badge);
+    });
+  }
+
+  function hideSyncBanner() {
+    syncBanner.classList.remove('show');
+  }
+
+  // Main Multiplayer Modal
+  const modal = el('div', { id: 'mp-modal' });
+  const modalCard = el('div', { className: 'mp-card' });
+  const modalTop = el('div', { className: 'mp-top' });
+  const modalTitle = el('h2', { className: 'mp-title' }, 'MULTIPLAYER');
+  const modalClose = el('button', { className: 'mp-close', type: 'button', 'aria-label': 'Close' }, '×');
+  modalTop.appendChild(modalTitle);
+  modalTop.appendChild(modalClose);
+
+  const modalBody = el('div', { className: 'mp-body' });
+  const modalFooter = el('div', { className: 'mp-footer' });
+
+  modalCard.appendChild(modalTop);
+  modalCard.appendChild(modalBody);
+  modalCard.appendChild(modalFooter);
+  modal.appendChild(modalCard);
+  document.body.appendChild(modal);
+
+  modalClose.addEventListener('click', closeModal);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeModal();
+  });
+
+  function openModal() {
+    state.modalOpen = true;
+    modal.classList.add('show');
+  }
+
+  function closeModal() {
+    state.modalOpen = false;
+    state.songPickerOpen = false;
+    modal.classList.remove('show');
+  }
+
+  // Capture-phase keyboard isolation: zero cost when modal is closed, full input safety when open
+  document.addEventListener('keydown', (e) => {
+    if (state.modalOpen) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeModal();
+        return;
+      }
+      e.stopPropagation();
+      return;
+    }
+    // During active match, Escape toggles non-pausing forfeit confirmation instead of pausing game
+    if (state.matchActive && e.code === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      forfeitConfirm.classList.toggle('show');
+    }
+  }, true);
+
+  function updateLaunchBtnState() {
+    if (state.room) {
+      launchBtn.classList.add('in-room');
+      launchLabel.textContent = `ROOM ${state.room.code} (${state.room.players.length})`;
+    } else {
+      launchBtn.classList.remove('in-room');
+      launchLabel.textContent = 'MULTIPLAYER';
+    }
+    updateLaunchBtnVisibility();
+  }
+
+  function updateLaunchBtnVisibility() {
+    const gameEl = document.getElementById('game');
+    const inGameScreen = !!(gameEl && gameEl.style.display !== 'none');
+    launchBtn.classList.toggle('mp-hidden', state.matchActive || inGameScreen);
+  }
+
+  // Watch #game visibility to hide floating button whenever player enters singleplayer or multiplayer gameplay
+  const gameElRef = document.getElementById('game');
+  if (gameElRef && window.MutationObserver) {
+    new MutationObserver(updateLaunchBtnVisibility).observe(gameElRef, { attributes: true, attributeFilter: ['style'] });
+  }
+  updateLaunchBtnVisibility();
+
+  // Watch native #option-overlay so closing Game Settings automatically returns user to MP Modal
+  const nativeOptionEl = document.getElementById('option-overlay');
+  if (nativeOptionEl && window.MutationObserver) {
+    new MutationObserver(() => {
+      const shown = nativeOptionEl.classList.contains('show');
+      if (!shown && state.reopenAfterOptions && !state.matchActive) {
+        state.reopenAfterOptions = false;
+        openModal();
+        renderModal();
+      }
+    }).observe(nativeOptionEl, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  function openGameSettingsFromMp() {
+    unlockAudioFromGesture();
+    if (typeof window.openOptions !== 'function') return;
+    state.reopenAfterOptions = true;
+    closeModal();
+    window.openOptions();
+  }
+
+  function readLocalOptions() {
+    try {
+      if (typeof OPT !== 'object' || !OPT) return null;
+      const spd = typeof window.effSpeed === 'function' ? window.effSpeed() : OPT.speed;
+      const isPhone = typeof PHONE_FX !== 'undefined' && !!PHONE_FX;
+      const keys = (!isPhone && Array.isArray(OPT.keys) && typeof window.keyLabel === 'function')
+        ? OPT.keys.map((k) => window.keyLabel(k)).join(' ')
+        : '';
+      return {
+        speed: Number(spd) || 4,
+        musicPct: Math.round((OPT.music ?? 1) * 100),
+        sfxPct: Math.round((OPT.sfx ?? 1) * 100),
+        gfx: !!OPT.gfx,
+        keys,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function adjustLocalSpeed(delta) {
+    try {
+      if (typeof OPT !== 'object' || !OPT) return;
+      const minS = typeof SPEED_MIN === 'number' ? SPEED_MIN : 0;
+      const maxS = typeof SPEED_MAX === 'number' ? SPEED_MAX : 10;
+      const maxE = typeof EXTRA_MAX === 'number' ? EXTRA_MAX : 10;
+      const cur = (OPT.speed || 0) + (OPT.speed >= maxS ? (OPT.extra || 0) : 0);
+      const next = Math.max(minS, Math.min(maxS + maxE, Math.round((cur + delta) * 2) / 2));
+      if (next <= maxS) {
+        OPT.speed = next;
+        OPT.extra = 0;
+      } else {
+        OPT.speed = maxS;
+        OPT.extra = Math.round((next - maxS) * 2) / 2;
+      }
+      if (typeof approachFor === 'function' && typeof effSpeed === 'function') {
+        APPROACH_TIME = approachFor(effSpeed());
+      }
+      if (typeof saveOpt === 'function') saveOpt();
+      if (typeof syncOptions === 'function') syncOptions();
+      renderModal();
+    } catch {}
+  }
+
+  function toggleLocalGfx() {
+    try {
+      if (typeof OPT !== 'object' || !OPT) return;
+      OPT.gfx = !OPT.gfx;
+      if (typeof saveOpt === 'function') saveOpt();
+      if (typeof syncOptions === 'function') syncOptions();
+      if (typeof applyGfx === 'function') applyGfx();
+      renderModal();
+    } catch {}
+  }
+
+  function buildGameSettingsPanel() {
+    const info = readLocalOptions();
+    if (!info) return null;
+    const panel = el('div', { className: 'mp-panel' });
+    panel.appendChild(el('div', { className: 'mp-label' }, 'Settingan Game Kamu (Berlaku Sebelum Match)'));
+
+    const bar = el('div', { className: 'mp-opt-bar' });
+    const chips = el('div', { className: 'mp-opt-chips' });
+
+    // Quick Note Speed Stepper
+    const spdChip = el('span', { className: 'mp-opt-chip' });
+    spdChip.appendChild(document.createTextNode('Speed '));
+    const minusBtn = el('button', { className: 'mp-step-btn', type: 'button', 'aria-label': 'Kurangi Speed' }, '−');
+    minusBtn.addEventListener('click', () => adjustLocalSpeed(-0.5));
+    const spdVal = el('strong', { style: 'min-width:2.2em;text-align:center;' }, info.speed.toFixed(1));
+    const plusBtn = el('button', { className: 'mp-step-btn', type: 'button', 'aria-label': 'Tambah Speed' }, '+');
+    plusBtn.addEventListener('click', () => adjustLocalSpeed(0.5));
+    spdChip.appendChild(minusBtn);
+    spdChip.appendChild(spdVal);
+    spdChip.appendChild(plusBtn);
+    chips.appendChild(spdChip);
+
+    // Quick GFX toggle
+    const gfxBtn = el('button', { className: 'mp-opt-chip clickable', type: 'button' }, `GFX: ${info.gfx ? 'ON' : 'OFF'}`);
+    gfxBtn.addEventListener('click', toggleLocalGfx);
+    chips.appendChild(gfxBtn);
+
+    chips.appendChild(el('span', { className: 'mp-opt-chip' }, `Music ${info.musicPct}% · SFX ${info.sfxPct}%`));
+    if (info.keys) {
+      chips.appendChild(el('span', { className: 'mp-opt-chip' }, `Keys: ${info.keys}`));
+    }
+
+    bar.appendChild(chips);
+
+    const fullBtn = el('button', { className: 'mp-btn blue sm', type: 'button' }, '⚙ Atur Lengkap');
+    fullBtn.addEventListener('click', openGameSettingsFromMp);
+    bar.appendChild(fullBtn);
+
+    panel.appendChild(bar);
+    return panel;
+  }
+
+  // =========================================================================
+  // 6. Modal Views (Home / Lobby / Waiting / Podium Results)
+  // =========================================================================
+  function getSavedName() {
+    try { return localStorage.getItem(LS_MP_NAME) || ''; } catch { return ''; }
+  }
+  function setSavedName(name) {
+    try { localStorage.setItem(LS_MP_NAME, name); } catch {}
+  }
+
+  function updatePingBadge() {
+    const badge = document.getElementById('mp-ping-badge');
+    if (badge) {
+      badge.textContent = state.wsConnected ? `ONLINE · ${state.rttMs}ms` : 'OFFLINE';
+      badge.className = 'mp-pill ' + (state.wsConnected ? 'ok' : 'warn');
+    }
+  }
+
+  function renderChatInto(logEl) {
+    logEl.textContent = '';
+    if (!state.chatLog.length) {
+      logEl.appendChild(el('div', { className: 'mp-chat-sys' }, 'Belum ada pesan di room.'));
+      return;
+    }
+    state.chatLog.forEach((m) => {
+      if (m.sys) {
+        logEl.appendChild(el('div', { className: 'mp-chat-sys' }, m.text));
+      } else {
+        const line = el('div');
+        const b = el('strong', null, m.fromName + ': ');
+        line.appendChild(b);
+        line.appendChild(document.createTextNode(m.text));
+        logEl.appendChild(line);
+      }
+    });
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function renderModal() {
+    if (!state.modalOpen) return;
+    modalBody.textContent = '';
+    modalFooter.textContent = '';
+
+    // Status Bar
+    const statusBar = el('div', { className: 'mp-status-bar' });
+    const pingBadge = el('span', {
+      id: 'mp-ping-badge',
+      className: 'mp-pill ' + (state.wsConnected ? 'ok' : 'warn'),
+    }, state.wsConnected ? `ONLINE · ${state.rttMs}ms` : 'CONNECTING…');
+    statusBar.appendChild(pingBadge);
+    statusBar.appendChild(el('span', null, 'Desktop & Mobile Web Wrapper · Non-Intrusive Mode'));
+    modalBody.appendChild(statusBar);
+
+    if (state.errorMsg) {
+      modalBody.appendChild(el('div', { className: 'mp-error' }, state.errorMsg));
+    }
+
+    if (!state.room) {
+      renderHomeView();
+    } else if (state.room.state === 'results' && state.room.lastResults) {
+      renderResultsView();
+    } else if (state.room.state === 'playing' && state.matchFinishedLocal) {
+      renderWaitingView();
+    } else {
+      renderLobbyView();
+    }
+  }
+
+  function renderHomeView() {
+    modalTitle.textContent = 'JEKETI MULTIPLAYER';
+
+    const namePanel = el('div', { className: 'mp-panel' });
+    namePanel.appendChild(el('div', { className: 'mp-label' }, 'Nickname Pemain'));
+    const nameInput = el('input', {
+      className: 'mp-input',
+      type: 'text',
+      maxlength: '12',
+      placeholder: 'Contoh: WotaPro48',
+      value: getSavedName(),
+    });
+    namePanel.appendChild(nameInput);
+    modalBody.appendChild(namePanel);
+
+    const grid = el('div', { className: 'mp-grid-2' });
+
+    // Create Room card
+    const createPanel = el('div', { className: 'mp-panel' });
+    createPanel.appendChild(el('div', { className: 'mp-label' }, 'Buat Room Baru'));
+    createPanel.appendChild(el('div', { style: 'font-size:13px;opacity:.8;' }, 'Pilih dari 93 lagu JKT48, atur Fair Mode / No-Fail, lalu bagikan kode ke teman.'));
+    const createBtn = el('button', { className: 'mp-btn primary', type: 'button' }, 'BUAT ROOM');
+    createBtn.addEventListener('click', () => {
+      unlockAudioFromGesture();
+      const nick = nameInput.value.trim() || 'Host';
+      setSavedName(nick);
+      state.chatLog = [];
+      connectWs(() => {
+        const firstSong = getSongs()[0];
+        wsSend({
+          type: 'create_room',
+          name: nick,
+          songId: firstSong ? firstSong.id : 'ayo_senyumlah',
+          fairMode: true,
+          noFail: true,
+        });
+      });
+    });
+    createPanel.appendChild(createBtn);
+
+    // Join Room card
+    const joinPanel = el('div', { className: 'mp-panel' });
+    joinPanel.appendChild(el('div', { className: 'mp-label' }, 'Gabung Room'));
+    const codeInput = el('input', {
+      className: 'mp-input code',
+      type: 'text',
+      maxlength: '8',
+      placeholder: 'KODE ROOM',
+      value: state.pendingInviteCode || '',
+    });
+    const joinBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'GABUNG');
+    const doJoin = () => {
+      unlockAudioFromGesture();
+      const code = codeInput.value.trim().toUpperCase();
+      if (!code) {
+        state.errorMsg = 'Masukkan kode room terlebih dahulu.';
+        renderModal();
+        return;
+      }
+      const nick = nameInput.value.trim() || 'Player';
+      setSavedName(nick);
+      state.pendingInviteCode = '';
+      state.chatLog = [];
+      connectWs(() => {
+        wsSend({ type: 'join_room', code, name: nick });
+      });
+    };
+    joinBtn.addEventListener('click', doJoin);
+    codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') doJoin(); });
+
+    joinPanel.appendChild(codeInput);
+    joinPanel.appendChild(joinBtn);
+
+    grid.appendChild(createPanel);
+    grid.appendChild(joinPanel);
+    modalBody.appendChild(grid);
+
+    const settingsPanel = buildGameSettingsPanel();
+    if (settingsPanel) modalBody.appendChild(settingsPanel);
+
+    modalFooter.appendChild(el('span', { style: 'font-size:12px;opacity:.7;' }, 'Skor multiplayer tidak dikirim ke leaderboard global resmi.'));
+    const closeB = el('button', { className: 'mp-btn gray sm', type: 'button' }, 'Tutup');
+    closeB.addEventListener('click', closeModal);
+    modalFooter.appendChild(closeB);
+  }
+
+  function renderLobbyView() {
+    const room = state.room;
+    const isHost = room.hostId === state.clientId;
+    const me = room.players.find((p) => p.id === state.clientId);
+    const song = findSongById(room.settings.songId);
+
+    modalTitle.textContent = `LOBBY · ${room.code}`;
+
+    // Room Code + Share Link
+    const codeBox = el('div', { className: 'mp-code-box' });
+    const left = el('div');
+    left.appendChild(el('div', { className: 'mp-label' }, 'Kode Room'));
+    left.appendChild(el('div', { className: 'mp-code-val' }, room.code));
+    codeBox.appendChild(left);
+
+    const shareRow = el('div', { className: 'mp-row' });
+    const copyCodeBtn = el('button', { className: 'mp-btn blue sm', type: 'button' }, 'Copy Kode');
+    copyCodeBtn.addEventListener('click', () => copyText(room.code, copyCodeBtn, 'Copied!'));
+    const copyLinkBtn = el('button', { className: 'mp-btn primary sm', type: 'button' }, 'Copy Link Invite');
+    copyLinkBtn.addEventListener('click', () => {
+      const inviteUrl = `${location.origin}/?room=${encodeURIComponent(room.code)}`;
+      copyText(inviteUrl, copyLinkBtn, 'Link Copied!');
+    });
+    shareRow.appendChild(copyCodeBtn);
+    shareRow.appendChild(copyLinkBtn);
+    codeBox.appendChild(shareRow);
+    modalBody.appendChild(codeBox);
+
+    // Song & Match Rules Panel
+    const songPanel = el('div', { className: 'mp-panel' });
+    songPanel.appendChild(el('div', { className: 'mp-label' }, 'Lagu & Aturan Match'));
+
+    const preview = el('div', { className: 'mp-song-preview' });
+    if (song && song.cover) {
+      preview.appendChild(el('img', { className: 'mp-song-cover', src: song.cover, alt: '' }));
+    }
+    const meta = el('div', { className: 'mp-song-meta' });
+    meta.appendChild(el('div', { className: 'mp-song-title' }, song ? song.title : room.settings.songId));
+    meta.appendChild(el('div', { className: 'mp-song-artist' }, song ? song.artist : ''));
+    preview.appendChild(meta);
+
+    if (isHost) {
+      const pickBtn = el('button', { className: 'mp-btn blue sm', type: 'button' }, state.songPickerOpen ? 'Tutup List' : 'Ganti Lagu');
+      pickBtn.addEventListener('click', () => {
+        state.songPickerOpen = !state.songPickerOpen;
+        renderModal();
+      });
+      preview.appendChild(pickBtn);
+    }
+    songPanel.appendChild(preview);
+
+    // Song Picker (Host only)
+    if (isHost && state.songPickerOpen) {
+      const picker = el('div', { className: 'mp-song-picker open' });
+      const searchIn = el('input', {
+        className: 'mp-input',
+        type: 'text',
+        placeholder: 'Cari dari 93 lagu JKT48…',
+        value: state.songSearch,
+      });
+      const listEl = el('div', { className: 'mp-song-list' });
+
+      const paintList = () => {
+        const q = state.songSearch.trim().toLowerCase();
+        listEl.textContent = '';
+        getSongs()
+          .filter((s) => !q || (s.title + ' ' + s.artist).toLowerCase().includes(q))
+          .forEach((s) => {
+            const item = el('div', { className: 'mp-song-item' + (s.id === room.settings.songId ? ' selected' : '') });
+            item.appendChild(el('span', null, s.title));
+            item.appendChild(el('span', { style: 'font-size:11px;opacity:.65;' }, s.artist));
+            item.addEventListener('click', () => {
+              state.songPickerOpen = false;
+              wsSend({ type: 'update_settings', songId: s.id });
+            });
+            listEl.appendChild(item);
+          });
+      };
+      searchIn.addEventListener('input', () => {
+        state.songSearch = searchIn.value;
+        paintList();
+      });
+      paintList();
+      picker.appendChild(searchIn);
+      picker.appendChild(listEl);
+      songPanel.appendChild(picker);
+    }
+
+    // Rule Toggles
+    const rulesRow = el('div', { className: 'mp-row' });
+    const fairLbl = el('label', { className: 'mp-toggle' });
+    const fairChk = el('input', { type: 'checkbox' });
+    fairChk.checked = !!room.settings.fairMode;
+    fairChk.disabled = !isHost;
+    fairChk.addEventListener('change', () => wsSend({ type: 'update_settings', fairMode: fairChk.checked }));
+    fairLbl.appendChild(fairChk);
+    fairLbl.appendChild(document.createTextNode('Fair Mode (Tanpa Bonus Kartu)'));
+
+    const nfLbl = el('label', { className: 'mp-toggle' });
+    const nfChk = el('input', { type: 'checkbox' });
+    nfChk.checked = !!room.settings.noFail;
+    nfChk.disabled = !isHost;
+    nfChk.addEventListener('change', () => wsSend({ type: 'update_settings', noFail: nfChk.checked }));
+    nfLbl.appendChild(nfChk);
+    nfLbl.appendChild(document.createTextNode('No-Fail (Tetap Main Sampai Habis)'));
+
+    const maxLbl = el('label', { className: 'mp-toggle' });
+    maxLbl.appendChild(document.createTextNode('Maks Pemain:'));
+    const maxSel = el('select', { className: 'mp-select' });
+    for (let n = Math.max(2, room.players.length); n <= 8; n++) {
+      const opt = el('option', { value: String(n) }, String(n));
+      if (n === room.settings.maxPlayers) opt.selected = true;
+      maxSel.appendChild(opt);
+    }
+    maxSel.disabled = !isHost;
+    maxSel.addEventListener('change', () => wsSend({ type: 'update_settings', maxPlayers: Number(maxSel.value) }));
+    maxLbl.appendChild(maxSel);
+
+    rulesRow.appendChild(fairLbl);
+    rulesRow.appendChild(nfLbl);
+    rulesRow.appendChild(maxLbl);
+    songPanel.appendChild(rulesRow);
+    modalBody.appendChild(songPanel);
+
+    const localSettingsPanel = buildGameSettingsPanel();
+    if (localSettingsPanel) modalBody.appendChild(localSettingsPanel);
+
+    // Players Panel
+    const playersPanel = el('div', { className: 'mp-panel' });
+    playersPanel.appendChild(el('div', { className: 'mp-label' }, `Pemain (${room.players.length}/${room.settings.maxPlayers})`));
+    const pList = el('div', { className: 'mp-players' });
+    room.players.forEach((p) => {
+      const row = el('div', { className: 'mp-player-row' + (p.id === state.clientId ? ' me' : '') });
+      const leftSide = el('div', { className: 'mp-row' });
+      leftSide.appendChild(el('span', null, p.name + (p.id === state.clientId ? ' (Kamu)' : '')));
+      if (p.isHost) leftSide.appendChild(el('span', { className: 'mp-badge host' }, 'HOST'));
+      row.appendChild(leftSide);
+
+      const rightSide = el('div', { className: 'mp-row' });
+      rightSide.appendChild(el('span', { className: 'mp-badge ' + (p.ready ? 'ready' : 'wait') }, p.ready ? 'READY' : 'BELUM READY'));
+      if (isHost && p.id !== state.clientId) {
+        const kickBtn = el('button', { className: 'mp-btn red sm', type: 'button' }, 'Kick');
+        kickBtn.addEventListener('click', () => wsSend({ type: 'kick_player', targetId: p.id }));
+        rightSide.appendChild(kickBtn);
+      }
+      row.appendChild(rightSide);
+      pList.appendChild(row);
+    });
+    playersPanel.appendChild(pList);
+    modalBody.appendChild(playersPanel);
+
+    // Lobby Chat
+    const chatPanel = el('div', { className: 'mp-panel' });
+    chatPanel.appendChild(el('div', { className: 'mp-label' }, 'Obrolan Lobby'));
+    const chatLogEl = el('div', { id: 'mp-chat-log', className: 'mp-chat-log' });
+    renderChatInto(chatLogEl);
+    const chatForm = el('form', { className: 'mp-chat-form' });
+    const chatInput = el('input', { className: 'mp-input', type: 'text', maxlength: '120', placeholder: 'Ketik pesan…' });
+    const chatSend = el('button', { className: 'mp-btn blue sm', type: 'submit' }, 'Kirim');
+    chatForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const txt = chatInput.value.trim();
+      if (!txt) return;
+      wsSend({ type: 'chat', text: txt });
+      chatInput.value = '';
+    });
+    chatForm.appendChild(chatInput);
+    chatForm.appendChild(chatSend);
+    chatPanel.appendChild(chatLogEl);
+    chatPanel.appendChild(chatForm);
+    modalBody.appendChild(chatPanel);
+
+    // Footer Actions
+    const leaveBtn = el('button', { className: 'mp-btn red sm', type: 'button' }, 'Keluar Room');
+    leaveBtn.addEventListener('click', () => {
+      wsSend({ type: 'leave_room' });
+      state.room = null;
+      updateLaunchBtnState();
+      renderModal();
+    });
+    modalFooter.appendChild(leaveBtn);
+
+    const rightBtns = el('div', { className: 'mp-row' });
+    if (isHost) {
+      const allOthersReady = room.players.every((p) => p.isHost || p.ready);
+      const startBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'MULAI MATCH');
+      startBtn.disabled = !allOthersReady;
+      startBtn.addEventListener('click', () => {
+        unlockAudioFromGesture();
+        wsSend({ type: 'start_match' });
+      });
+      rightBtns.appendChild(startBtn);
+    } else if (me) {
+      const readyBtn = el('button', { className: 'mp-btn ' + (me.ready ? 'gray' : 'green'), type: 'button' }, me.ready ? 'BATAL READY' : 'SIAP (READY)');
+      readyBtn.addEventListener('click', () => {
+        unlockAudioFromGesture();
+        wsSend({ type: 'set_ready', ready: !me.ready });
+      });
+      rightBtns.appendChild(readyBtn);
+    }
+    modalFooter.appendChild(rightBtns);
+  }
+
+  function renderWaitingView() {
+    modalTitle.textContent = 'MENUNGGU PEMAIN LAIN…';
+    const panel = el('div', { className: 'mp-panel' });
+    panel.appendChild(el('div', { className: 'mp-label' }, 'Skor Sementara (Live)'));
+    const list = el('div', { className: 'mp-players' });
+    state.liveRows.forEach((r) => {
+      const row = el('div', { className: 'mp-podium-row' + (r.id === state.clientId ? ' me' : '') });
+      row.appendChild(el('div', { className: 'mp-podium-rank' }, '#' + r.rank));
+      const nm = el('div');
+      nm.appendChild(el('div', null, r.name));
+      nm.appendChild(el('div', { className: 'mp-podium-meta' }, r.status === 'playing' ? 'Masih bermain…' : r.status.toUpperCase()));
+      row.appendChild(nm);
+      row.appendChild(el('div', { className: 'mp-podium-meta' }, `${Number(r.acc || 0).toFixed(1)}%`));
+      row.appendChild(el('div', { className: 'mp-podium-score' }, Number(r.score || 0).toLocaleString('en-US')));
+      list.appendChild(row);
+    });
+    panel.appendChild(list);
+    modalBody.appendChild(panel);
+  }
+
+  function renderResultsView() {
+    const room = state.room;
+    const res = room.lastResults;
+    const song = findSongById(res.songId);
+    const isHost = room.hostId === state.clientId;
+
+    modalTitle.textContent = 'HASIL MULTIPLAYER';
+
+    const head = el('div', { className: 'mp-code-box' });
+    head.appendChild(el('div', { style: 'font-weight:800;font-size:15px;' }, song ? `${song.title} — ${song.artist}` : res.songId));
+    head.appendChild(el('span', { className: 'mp-pill pink' }, res.settings && res.settings.fairMode ? 'FAIR MODE' : 'CARDS MODE'));
+    modalBody.appendChild(head);
+
+    const panel = el('div', { className: 'mp-panel' });
+    const medals = ['🥇', '🥈', '🥉'];
+    (res.rankings || []).forEach((r, idx) => {
+      const cls = 'mp-podium-row' + (idx === 0 ? ' rank-1' : '') + (r.id === state.clientId ? ' me' : '');
+      const row = el('div', { className: cls });
+      row.appendChild(el('div', { className: 'mp-podium-rank' }, medals[idx] || ('#' + (idx + 1))));
+
+      const info = el('div');
+      const badges = [];
+      if (r.ap) badges.push('★AP');
+      else if (r.fc) badges.push('FC');
+      if (r.status === 'forfeited') badges.push('FORFEIT');
+      else if (r.status === 'failed') badges.push('FAIL');
+      info.appendChild(el('div', null, `${r.name}${badges.length ? ' · ' + badges.join(' ') : ''}`));
+      const statLine = r.stats
+        ? `P:${r.stats.PERFECT} G:${r.stats.GREAT} Gd:${r.stats.GOOD} B:${r.stats.BAD} M:${r.stats.MISS} · Max ${r.maxCombo}x`
+        : `Max Combo ${r.maxCombo || 0}x · Miss ${r.miss || 0}`;
+      info.appendChild(el('div', { className: 'mp-podium-meta' }, statLine));
+      row.appendChild(info);
+
+      const gradeBox = el('div', { style: 'text-align:right;' });
+      gradeBox.appendChild(el('div', { className: 'mp-pill' }, r.grade || '-'));
+      gradeBox.appendChild(el('div', { className: 'mp-podium-meta' }, `${Number(r.acc || 0).toFixed(1)}%`));
+      row.appendChild(gradeBox);
+
+      row.appendChild(el('div', { className: 'mp-podium-score' }, Number(r.score || 0).toLocaleString('en-US')));
+      panel.appendChild(row);
+    });
+    modalBody.appendChild(panel);
+
+    const leaveBtn = el('button', { className: 'mp-btn red sm', type: 'button' }, 'Keluar Room');
+    leaveBtn.addEventListener('click', () => {
+      wsSend({ type: 'leave_room' });
+      state.room = null;
+      updateLaunchBtnState();
+      renderModal();
+    });
+    modalFooter.appendChild(leaveBtn);
+
+    if (isHost) {
+      const backBtn = el('button', { className: 'mp-btn green', type: 'button' }, 'KEMBALI KE LOBBY');
+      backBtn.addEventListener('click', () => {
+        wsSend({ type: 'return_lobby' });
+      });
+      modalFooter.appendChild(backBtn);
+    } else {
+      modalFooter.appendChild(el('span', { style: 'font-size:13px;font-weight:700;opacity:.75;' }, 'Menunggu Host kembali ke lobby…'));
+    }
+  }
+
+  function copyText(text, btn, okLabel) {
+    const prev = btn.textContent;
+    const done = () => {
+      btn.textContent = okLabel;
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    };
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand && document.execCommand('copy');
+        ta.remove();
+        if (ok) { done(); return; }
+      } catch {}
+      window.prompt('Salin teks ini:', text);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  // =========================================================================
+  // 7. Auto-detect ?room=XXXXX invite links (Desktop & Mobile iframe)
+  // =========================================================================
+  (function checkInviteParam() {
+    let roomCode = '';
+    try {
+      roomCode = new URLSearchParams(location.search).get('room') || '';
+    } catch {}
+    if (!roomCode) {
+      try {
+        if (window.parent && window.parent !== window) {
+          roomCode = new URLSearchParams(window.parent.location.search).get('room') || '';
+        }
+      } catch {}
+    }
+    if (roomCode) {
+      state.pendingInviteCode = roomCode.trim().toUpperCase().slice(0, 8);
+      setTimeout(() => {
+        openModal();
+        connectWs();
+        renderModal();
+      }, 450);
+    }
+  })();
+})();

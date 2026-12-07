@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: jeketi-rhythm-multiplayer
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /__mp/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: UPSTREAM_ORIGIN
+        value: https://jeketi-rhythm.web.id

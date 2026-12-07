@@ -1,0 +1,16 @@
+{
+  "name": "jeketi-rhythm-multiplayer",
+  "version": "1.0.0",
+  "description": "Web wrapper and real-time multiplayer server for JEKETI RHYTHM (Desktop & Mobile)",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}
